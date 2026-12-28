@@ -86,23 +86,14 @@ using NetProfileMetadata = std::array<uint32_t, k_uFramegenNetProfileMetadataWor
 	if ( metadata.size() != k_uFramegenNetProfileMetadataWords
 		|| metadata[ 0 ] != k_uFramegenNetMagic
 		|| metadata[ 1 ] < k_uFramegenNetOldestVersion
-		|| metadata[ 1 ] > k_uFramegenNetVersion
-		|| metadata[ 2 ] != k_uFramegenNetLayerCount )
+		|| metadata[ 1 ] > k_uFramegenNetVersion )
 	{
 		return 0u;
 	}
 
-	for ( uint32_t layer = 0; layer < k_uFramegenNetLayerCount; layer++ )
-	{
-		const size_t offset = 3u + static_cast<size_t>( layer ) * 3u;
-		if ( metadata[ offset + 0u ] != k_uFramegenNetLayerDims[ layer ][ 0 ]
-			|| metadata[ offset + 1u ] != k_uFramegenNetLayerDims[ layer ][ 1 ]
-			|| metadata[ offset + 2u ] != k_uFramegenNetKernelWidth )
-		{
-			return 0u;
-		}
-	}
-	return metadata[ 1 ];
+	const NetProfileMetadata expected = net_profile_metadata( metadata[ 1 ] );
+	return std::equal( metadata.begin() + 2u, metadata.end(), expected.begin() + 2u )
+		? metadata[ 1 ] : 0u;
 }
 
 // Validate all served parameters before the GPU can observe them. V1/V2 used
@@ -163,46 +154,92 @@ inline void net_profile_append_word( std::vector<uint8_t> &bytes, uint32_t word 
 		bytes.push_back( uint8_t( word >> shift ) );
 }
 
+namespace detail
+{
+
+[[nodiscard]] inline bool net_profile_has_key( std::span<const NetProfileSet> sets, uint32_t key )
+{
+	return std::any_of( sets.begin(), sets.end(),
+		[&]( const NetProfileSet &set ) { return set.key == key; } );
+}
+
+// Zero means invalid; a valid envelope bounds every subsequent set read.
+[[nodiscard]] inline uint32_t net_profile_set_count( std::span<const uint8_t> bytes )
+{
+	if ( bytes.size() < 12u
+		|| net_profile_read_word( bytes, 0u ) != k_uFramegenNetProfileMagic
+		|| net_profile_read_word( bytes, 4u ) != k_uFramegenNetProfileVersion )
+		return 0u;
+	const uint32_t count = net_profile_read_word( bytes, 8u );
+	if ( count == 0u || count > k_uFramegenNetProfileMaxSets
+		|| bytes.size() != 12u + count * ( 4u + k_uFramegenNetBlobBytes ) )
+		return 0u;
+	return count;
+}
+
+// The caller has validated the envelope and supplies one complete set.
+[[nodiscard]] inline std::optional<NetProfileSet> decode_net_profile_set(
+	std::span<const uint8_t> bytes, std::span<const NetProfileSet> previous )
+{
+	const uint32_t key = net_profile_read_word( bytes, 0u );
+	if ( net_profile_has_key( previous, key ) )
+		return std::nullopt;
+	size_t offset = 4u;
+	NetProfileMetadata metadata;
+	for ( uint32_t &word : metadata )
+	{
+		word = net_profile_read_word( bytes, offset );
+		offset += 4u;
+	}
+	if ( net_profile_metadata_version( metadata ) != k_uFramegenNetVersion )
+		return std::nullopt;
+	std::vector<float> weights( k_uFramegenNetFloats );
+	for ( float &weight : weights )
+	{
+		weight = std::bit_cast<float>( net_profile_read_word( bytes, offset ) );
+		offset += 4u;
+	}
+	if ( !validate_and_migrate_net_profile_weights( k_uFramegenNetVersion, weights ) )
+		return std::nullopt;
+	return NetProfileSet{ key, std::move( weights ) };
+}
+
+[[nodiscard]] inline bool append_net_profile_set( std::vector<uint8_t> &bytes,
+	const NetProfileSet &set, std::span<const NetProfileSet> previous )
+{
+	if ( net_profile_has_key( previous, set.key ) )
+		return false;
+	if ( set.weights.size() != k_uFramegenNetFloats
+		|| !std::all_of( set.weights.begin(), set.weights.end(), is_finite_binary32 ) )
+		return false;
+
+	net_profile_append_word( bytes, set.key );
+	for ( const uint32_t word : net_profile_metadata() )
+		net_profile_append_word( bytes, word );
+	for ( const float weight : set.weights )
+		net_profile_append_word( bytes, std::bit_cast<uint32_t>( weight ) );
+	return true;
+}
+
+} // namespace detail
+
 // Returns nullopt for anything but a well-formed current profile: wrong magic
 // or version, a set count outside 1..8, a duplicate key, a wrong length, an
 // embedded blob that is not the current GSFR, or a non-finite weight.
 [[nodiscard]] inline std::optional<std::vector<NetProfileSet>> decode_net_profile( std::span<const uint8_t> bytes )
 {
-	if ( bytes.size() < 12u
-		|| net_profile_read_word( bytes, 0u ) != k_uFramegenNetProfileMagic
-		|| net_profile_read_word( bytes, 4u ) != k_uFramegenNetProfileVersion )
+	const uint32_t count = detail::net_profile_set_count( bytes );
+	if ( count == 0u )
 		return std::nullopt;
-	const uint32_t count = net_profile_read_word( bytes, 8u );
-	if ( count == 0u || count > k_uFramegenNetProfileMaxSets
-		|| bytes.size() != 12u + count * ( 4u + k_uFramegenNetBlobBytes ) )
-		return std::nullopt;
-
 	std::vector<NetProfileSet> sets;
 	size_t offset = 12u;
 	for ( uint32_t i = 0u; i < count; i++ )
 	{
-		const uint32_t key = net_profile_read_word( bytes, offset );
-		offset += 4u;
-		if ( std::any_of( sets.begin(), sets.end(),
-			[&]( const NetProfileSet &set ) { return set.key == key; } ) )
+		auto set = detail::decode_net_profile_set( bytes.subspan( offset, 4u + k_uFramegenNetBlobBytes ), sets );
+		if ( !set )
 			return std::nullopt;
-		NetProfileMetadata metadata;
-		for ( uint32_t &word : metadata )
-		{
-			word = net_profile_read_word( bytes, offset );
-			offset += 4u;
-		}
-		if ( net_profile_metadata_version( metadata ) != k_uFramegenNetVersion )
-			return std::nullopt;
-		std::vector<float> weights( k_uFramegenNetFloats );
-		for ( float &weight : weights )
-		{
-			weight = std::bit_cast<float>( net_profile_read_word( bytes, offset ) );
-			offset += 4u;
-		}
-		if ( !validate_and_migrate_net_profile_weights( k_uFramegenNetVersion, weights ) )
-			return std::nullopt;
-		sets.push_back( { key, std::move( weights ) } );
+		sets.push_back( std::move( *set ) );
+		offset += 4u + k_uFramegenNetBlobBytes;
 	}
 	return sets;
 }
@@ -218,20 +255,8 @@ inline void net_profile_append_word( std::vector<uint8_t> &bytes, uint32_t word 
 	net_profile_append_word( bytes, uint32_t( sets.size() ) );
 	for ( size_t i = 0u; i < sets.size(); i++ )
 	{
-		const NetProfileSet &set = sets[ i ];
-		for ( size_t j = 0u; j < i; j++ )
-		{
-			if ( sets[ j ].key == set.key )
-				return std::nullopt;
-		}
-		if ( set.weights.size() != k_uFramegenNetFloats
-			|| !std::all_of( set.weights.begin(), set.weights.end(), is_finite_binary32 ) )
+		if ( !detail::append_net_profile_set( bytes, sets[ i ], sets.first( i ) ) )
 			return std::nullopt;
-		net_profile_append_word( bytes, set.key );
-		for ( const uint32_t word : net_profile_metadata() )
-			net_profile_append_word( bytes, word );
-		for ( const float weight : set.weights )
-			net_profile_append_word( bytes, std::bit_cast<uint32_t>( weight ) );
 	}
 	return bytes;
 }

@@ -296,6 +296,12 @@ static void test_net_profile_contract()
 	}
 	CHECK( net_profile_metadata_version(
 		std::span<const uint32_t>( current.data(), current.size() - 1u ) ) == 0u );
+	for ( size_t size = 0u; size < current.size(); size++ )
+		CHECK( net_profile_metadata_version( std::span<const uint32_t>( current.data(), size ) ) == 0u );
+	std::vector<uint32_t> oversized( current.begin(), current.end() );
+	oversized.push_back( 0u );
+	CHECK( net_profile_metadata_version( oversized ) == 0u );
+	static_assert( net_profile_metadata_version( current ) == k_uFramegenNetVersion );
 
 	std::array<float, k_uFramegenNetFloats> weights = {};
 	for ( size_t i = 0; i < weights.size(); i++ )
@@ -328,6 +334,19 @@ static void test_net_profile_contract()
 	CHECK( !validate_and_migrate_net_profile_weights( k_uFramegenNetVersion + 1u, weights ) );
 	CHECK( !validate_and_migrate_net_profile_weights( k_uFramegenNetShadingVersion,
 		std::span<float>( weights.data(), weights.size() - 1u ) ) );
+	// Even legacy parameters that migration would zero must be finite first.
+	for ( const uint32_t version : { 1u, 2u } )
+	{
+		for ( const uint32_t bits : { 0x7fc00000u, 0x7f800000u, 0xff800000u } )
+		{
+			weights = original;
+			weights[ k_uFramegenNetShadingBias ] = std::bit_cast<float>( bits );
+			const auto invalid = weights;
+			CHECK( !validate_and_migrate_net_profile_weights( version, weights ) );
+			CHECK( std::equal( weights.begin(), weights.end(), invalid.begin(),
+				[]( float actual, float expected ) { return std::bit_cast<uint32_t>( actual ) == std::bit_cast<uint32_t>( expected ); } ) );
+		}
+	}
 }
 
 static void test_net_profile_sets()
@@ -452,6 +471,112 @@ static void test_net_profile_sets()
 	CHECK( !net_profile_needs_save( 4u, 4u, 100u, 100u ) );
 	CHECK( net_profile_needs_save( 5u, 4u, 100u, 100u ) );
 	CHECK( net_profile_needs_save( 4u, 4u, 101u, 100u ) );
+}
+
+static void test_net_profile_unknown_key_names()
+{
+	using namespace gamescope::framegen;
+	constexpr uint32_t keys[] = { 0xf3u, 3u, 0x1000u, 0x50u, 0xffffffffu };
+	constexpr const char *names[] = {
+		"unknown key=0x000000f3", "unknown key=0x00000003", "unknown key=0x00001000",
+		"unknown key=0x00000050", "unknown key=0xffffffff",
+	};
+	char name[ 48 ];
+	for ( size_t i = 0u; i < std::size( keys ); i++ )
+	{
+		net_input_key_name( keys[ i ], name, sizeof( name ) );
+		CHECK( std::string_view( name ) == names[ i ] );
+	}
+}
+
+static void test_net_profile_wire_bytes()
+{
+	using namespace gamescope::framegen;
+	// Independent wire oracle: no codec helpers construct the expected bytes.
+	constexpr uint32_t metadata[] = { 0x52465347u, 3u, 3u, 12u, 16u, 3u, 16u, 16u, 3u, 16u, 4u, 3u };
+	constexpr uint32_t bits[] = {
+		0u, 0x80000000u, 1u, 0x80000001u, 0x007fffffu, 0x807fffffu,
+		0x00800000u, 0x80800000u, 0x7f7fffffu, 0xff7fffffu, 0x3f800000u,
+	};
+	std::vector<uint8_t> expected = { 'G', 'S', 'F', 'P', 1u, 0u, 0u, 0u, 2u, 0u, 0u, 0u };
+	const auto append = [&]( uint32_t word )
+	{
+		expected.push_back( uint8_t( word ) );
+		expected.push_back( uint8_t( word >> 8u ) );
+		expected.push_back( uint8_t( word >> 16u ) );
+		expected.push_back( uint8_t( word >> 24u ) );
+	};
+	std::vector<NetProfileSet> sets;
+	// Unknown keys remain opaque identities, in caller order.
+	for ( const uint32_t key : { 0xffffffffu, 0u } )
+	{
+		append( key );
+		for ( const uint32_t word : metadata )
+			append( word );
+		std::vector<float> weights;
+		for ( size_t i = 0u; i < k_uFramegenNetFloats; i++ )
+		{
+			const uint32_t word = bits[ i % std::size( bits ) ];
+			append( word );
+			weights.push_back( std::bit_cast<float>( word ) );
+		}
+		sets.push_back( { key, std::move( weights ) } );
+	}
+	const auto encoded = encode_net_profile( sets );
+	CHECK( encoded == expected );
+	const auto decoded = decode_net_profile( expected );
+	CHECK( decoded && decoded->size() == sets.size() );
+	if ( !decoded || decoded->size() != sets.size() )
+		return;
+	for ( size_t i = 0u; i < sets.size(); i++ )
+	{
+		CHECK( ( *decoded )[ i ].key == sets[ i ].key );
+		const auto &actual = ( *decoded )[ i ].weights;
+		CHECK( std::equal( actual.begin(), actual.end(), sets[ i ].weights.begin(), sets[ i ].weights.end(),
+			[]( float actual, float expected ) { return std::bit_cast<uint32_t>( actual ) == std::bit_cast<uint32_t>( expected ); } ) );
+	}
+}
+
+static void test_net_profile_later_set_rejection()
+{
+	using namespace gamescope::framegen;
+	std::vector<NetProfileSet> sets;
+	for ( uint32_t key = 0u; key < k_uFramegenNetProfileMaxSets; key++ )
+		sets.push_back( { key, std::vector<float>( k_uFramegenNetFloats, 0.125f ) } );
+	const auto encoded = encode_net_profile( sets );
+	CHECK( encoded.has_value() );
+	if ( !encoded )
+		return;
+	const auto rejectWord = [&]( size_t offset, uint32_t word )
+	{
+		std::vector<uint8_t> bytes = *encoded;
+		for ( uint32_t b = 0u; b < 4u; b++ )
+			bytes[ offset + b ] = uint8_t( word >> ( 8u * b ) );
+		CHECK( !decode_net_profile( bytes ) );
+	};
+	for ( size_t size = 0u; size < 12u; size++ )
+		CHECK( !decode_net_profile( std::span<const uint8_t>( encoded->data(), size ) ) );
+	rejectWord( 8u, 0xffffffffu );
+	const size_t lastKey = 12u + ( sets.size() - 1u ) * ( 4u + k_uFramegenNetBlobBytes );
+	rejectWord( lastKey, sets.front().key );
+	const size_t lastBlob = lastKey + 4u;
+	for ( size_t word = 0u; word < k_uFramegenNetProfileMetadataWords; word++ )
+		rejectWord( lastBlob + word * 4u, 0u );
+	for ( const uint32_t version : { 1u, 2u, k_uFramegenNetVersion + 1u } )
+		rejectWord( lastBlob + 4u, version );
+	for ( const uint32_t bits : { 0x7fc00000u, 0x7f800000u, 0xff800000u } )
+	{
+		rejectWord( encoded->size() - 4u, bits );
+		auto bad = sets;
+		bad.back().weights.back() = std::bit_cast<float>( bits );
+		CHECK( !encode_net_profile( bad ) );
+	}
+	auto bad = sets;
+	bad.back().key = bad.front().key;
+	CHECK( !encode_net_profile( bad ) );
+	bad = sets;
+	bad.back().weights.push_back( 0.0f );
+	CHECK( !encode_net_profile( bad ) );
 }
 
 static std::string read_test_file( const std::string &path )
@@ -1741,6 +1866,9 @@ int main()
 	test_names();
 	test_net_profile_contract();
 	test_net_profile_sets();
+	test_net_profile_unknown_key_names();
+	test_net_profile_wire_bytes();
+	test_net_profile_later_set_rejection();
 	test_atomic_output_file();
 	test_numeric_settings_contract();
 	test_adaptation_policy();

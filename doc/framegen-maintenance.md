@@ -46,6 +46,11 @@ Start here, then read the matching class in
 | Numeric and setting contracts | `src/framegen/numeric.hpp`, `src/framegen/settings.hpp` | fast-math-safe fp32 classification and strict scalar/path parsing |
 | Shader and ML contracts | `src/framegen/push_constants.hpp`, `src/framegen/net_layout.hpp`, `src/framegen/net_profile.hpp` | CPU/GLSL ABI, tensor layout, and GSFR validation/migration |
 | Atomic capture/profile output | `src/framegen/atomic_file.hpp`, `src/framegen/atomic_file.cpp` | unique same-directory staging, checked buffered close, cleanup, and atomic rename |
+| Capture and learned-weight file I/O | `src/framegen/capture_file.hpp`, `src/framegen/capture_file.cpp`, `src/framegen/net_profile_io.hpp`, `src/framegen/net_profile_io.cpp` | field/colour capture output from borrowed readback planes; learned-weight file reading and classification |
+| Online-training cadence | `src/framegen/learning.hpp` | one training decision per real pair, shared by foreground and idle work |
+| HUD history split and GPU identity | `src/framegen/hud_history.hpp`, `src/framegen/gpu_diagnostics.hpp` | pure HUD-free-history decisions; presenter/renderer identity and its evidence |
+| Host-phase vblank | `src/framegen/vblank.hpp` | next display vblank from the last marked vblank and refresh interval |
+| Standalone compute contracts | `src/framegen/backend_contract.def`, `src/framegen/backend_contract.h`, `src/framegen/backend_contract.hpp`, `src/framegen/compute_job.hpp`, `src/framegen/training_dispatch.hpp`, `src/framegen/training_report.h`, `src/framegen/training_report.hpp` | contracts used by `tools/framegen-compute`, not by the renderer |
 | Held-out colour capture policy | `src/framegen/color_probe.hpp` | pure reference/endpoint offset selection and measured phase admission; the renderer retains continuity checks, settings, textures, completion and submission |
 | Vulkan scheduling and algorithms | `src/rendervulkan.cpp`, `src/rendervulkan.hpp` | history, resources, dispatch recording, and ML execution |
 | Queue and timestamp execution | `src/framegen/device.cpp`, `src/rendervulkan.hpp` | framegen submission, completion, command-buffer retirement, and GPU-time accounting |
@@ -544,6 +549,11 @@ a matching commit alone does not establish working-tree freshness. Check
 `last_docs_commit`, pending rescore/decision lanes and queued updates as well as
 `last_sync_commit`.
 
+A matching commit and zero stale pages do not show that the stored analysis is
+current. After a Repowise upgrade, read the doctor's `Index data` check: it
+reports Git history, health and security results written by an older analyzer.
+Refresh them with `repowise update --no-workspace --index-only`.
+
 Inspect cascade-budget and stale-page warnings. Use the reported cascade scope
 or `repowise generate --stale` for remaining selected model pages; reserve
 `repowise update --full` for an incomplete index or generation-selection
@@ -560,17 +570,18 @@ it skips historical cost rows for that run without changing repository settings.
 An open `serve` connection alone does not establish which writer caused a lock.
 If MCP says indexed uncommitted edits no longer exist after a commit, run a clean
 `repowise update --working-tree --docs --no-agents` to clear the recorded overlay and
-refresh its pages. A commit-only update preserves that overlay in Repowise 0.59.
+refresh its pages. A commit-only update preserved that overlay in Repowise 0.59;
+this has not been rechecked in later versions.
 
-The installed 0.59 build's `reindex` also embeds tombstoned pages. When the full
-doctor identifies those vectors as orphaned, its supported `--repair` reconciles
-the stores; another reindex recreates them. Its coordinator count includes SQL
-tombstones even though the ID reconciliation excludes them, so the count can
-still report drift after the live IDs agree. Preserve that diagnostic evidence;
-do not delete archived pages or weaken checks to force a green result.
+Repowise 0.61 and later leave tombstoned pages out of `reindex` and of the
+doctor's coordinator count, so remaining SQL/vector drift is a real finding.
+Missing vectors need `repowise reindex` (embedding calls only); orphaned ones are
+reconciled by the doctor's `--repair`. Do not delete archived pages or weaken
+checks to force a green result. From 0.65, each Markdown section is also stored
+and embedded as a `document_section` page.
 
-In Repowise 0.59, the unfiltered default-table health recomputation persists its
-results; JSON or file-filtered recomputation only reports them. Verify stored
+The unfiltered default-table health recomputation persists its results; JSON or
+file-filtered recomputation only reports them. Verify stored
 health through MCP as well as CLI output, including the analyzed revision and
 available coverage. Keep genuine findings; freshness does not mean a clean score.
 Full rescoring can change contextual/history deductions without source changes;
@@ -578,7 +589,7 @@ compare the same scope and counting mode. Unanalysed files and unmeasured
 coverage remain explicit gaps even when no indexing or rescoring is pending.
 
 For an unanalysed file, inspect the MCP `get_health` target's `unresolved.reason`
-before refreshing again. Repowise 0.59/analyzer 43 reports
+before refreshing again. Repowise reports
 `language_not_supported` for the Lua files under `scripts/00-gamescope/`;
 they are indexed as Luau but have no code-health dialect. Preserve that unknown
 score rather than excluding the files, changing their language or repeatedly
@@ -588,8 +599,8 @@ an empty findings list in either unsupported scope does not mean clean code.
 Regenerate coverage through the relevant tests before ingesting a fresh report
 with `repowise coverage add <report> --strict`. Its measurement revision follows
 the report's modification time, rather than ingestion time. Preserve original
-reports and their timestamps. In Repowise 0.59, each import replaces the stored
-coverage map: pass every still-applicable report in the same invocation to retain
+reports and their timestamps. In Repowise 0.59, each import replaced the stored
+coverage map (not rechecked since): pass every still-applicable report in the same invocation to retain
 coverage and test contexts from other suites. A focused fixture's percentage
 describes its instrumented region, not the entire backend file.
 

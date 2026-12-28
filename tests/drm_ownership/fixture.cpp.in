@@ -59,6 +59,7 @@ using std::vector;
 using std::string_view;
 
 static string_view scenario;
+static bool candidate=false;
 static const char *hold = "none";
 static bool stale = false;
 static uint64_t nowNs = 2'000'000'000;
@@ -411,6 +412,9 @@ int drm_prepare_liftoff(drm_t *drm,const FrameInfo_t *frameInfo,bool needs_modes
         }
     }
     assert(id(drm->m_FbIdsInRequest)==unsigned(mockReq));
+    // In the frozen missing-FB trace the retry imports a different image.
+    // Reject that layout too. Retrying the unavailable output fails above.
+    if (scenario=="missing-fb" && failedImport) return -EINVAL;
     if (prepareResults.empty()) return 0;
     int r=prepareResults.front();
     prepareResults.pop_front();
@@ -424,6 +428,17 @@ int drm_prepare(drm_t *drm,bool async,const FrameInfo_t *frameInfo) {
     // A failed direct attempt can be followed by a newly selected composite.
     // A mode retry, in contrast, has no intervening selection.
     if (attempts.empty() || (attempts.front()==id(base) && submitSeq)) selectedAtPrepare=fb;
+    else if (candidate) assert(attempts.size()==1 && fb==selectedAtPrepare);
+    if (candidate && submitSeq) {
+        // Check the scanout description on both prepares, including the
+        // framegen-off case where the input needs color management.
+        const auto &layer=frameInfo->layers.get(0);
+        assert(layer.scale.x==1 && layer.scale.y==1 && layer.filter==GamescopeUpscaleFilter::NEAREST);
+        assert(!layer.applyColorMgmt && !frameInfo->applyOutputColorMgmt);
+        assert(frameInfo->outputEncodingEOTF==(scenario=="off-retry"?EOTF_PQ:0));
+        assert(layer.colorspace==(scenario=="off-retry"?GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ:
+                                                        GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB));
+    }
     attempts.push_back(fb);
     if (failedImport && attempts.size()==1)
         frameInfo->layers.get(0).tex->GetBackendFb()->available=false;
@@ -510,7 +525,7 @@ struct { struct { float flBacklightLutGain=1; } current; struct {bool enabled=fa
 bool drm_supports_color_mgmt(drm_t *) { return true; }
 struct DRM:Backend {
 #define vulkan_framegen_note_present_composite_seqno observe_note
-// @drm 3939-4309
+// @present 3939-4309
 #undef vulkan_framegen_note_present_composite_seqno
 // @drm 4482-4613
 } display;
@@ -592,6 +607,10 @@ PaintOutcome_t paint_all(Focus *,bool async) {
     FrameInfo_t frameInfo;
     auto layer=frameInfo.layers.push();
     layer->tex=base;
+    if (scenario=="off-retry") {
+        frameInfo.outputEncodingEOTF=EOTF_PQ;
+        frameInfo.applyOutputColorMgmt=layer->applyColorMgmt=true;
+    }
     layer->ulCommitID=clientId;
     layer->acquireReadyTimeNs=nowNs-10'000;
 // @sc 3204-3205
@@ -789,6 +808,7 @@ static void step(bool real,bool timerTick=true,bool signalDeadline=false,bool sa
         if (observed.eKind!=Kind::Hold && observed.ulCompositeSeqNo)
             assert(imageSeq.at(selectedAtPrepare)==observed.ulCompositeSeqNo);
         if (accepted && !checkOwner(selectedAtPrepare,requestedFB,visible)) {
+            assert(!candidate);
             assert(scenario=="retry" || scenario=="bidir-retry");
             assert(attempts.size()==2 && attempts[1]==id(base));
             hold="retry-owner";
@@ -949,6 +969,14 @@ static void hybridTrace() {
     assert(requestedFB==compositeId && !shown->IsInUse());
 }
 
+static void checkRetry() {
+    assert(modeChange && rollbacks==1 && attempts.size()==2 && attempts.front()==selectedAtPrepare);
+    assert(selectedAtPrepare!=id(base) && attempts.back()==requestedFB && id(g_DRM.m_VisibleFbIds)==requestedFB);
+    assert(requestedFB==(candidate?selectedAtPrepare:id(base)));
+    assert(string_view(hold)==(candidate?"none":"retry-owner"));
+    assert(!polls && !dirtied);
+}
+
 static void delayedTrace() {
     const auto &h=g_framegenHistory;
     step(true);
@@ -990,8 +1018,9 @@ static void delayedTrace() {
     assert(observed.eKind==Kind::DelayedReal && observed.ulCompositeSeqNo==firstSeq);
     assert(selectedAtPrepare==firstId && observed.ulCompositeSeqNo!=submitSeq);
     if (scenario=="bidir-retry") {
-        assert(id(g_DRM.m_VisibleFbIds)==id(base) && id(base)!=firstId);
-        assert(string_view(hold)=="retry-owner" && s_LastRepaintIteration.retiredThroughSeq==firstSeq);
+        checkRetry();
+        assert(s_LastRepaintIteration.retiredThroughSeq==firstSeq);
+        assert(s_LastRepaintIteration.overlay_carrier()==carrier && s_LastRepaintIteration.forced_carrier()==carrier);
         return;
     }
     if (scenario=="bidir-reject") {
@@ -1027,7 +1056,7 @@ static void delayedTrace() {
     }
 }
 static void standardTrace() {
-    if (scenario=="direct") { enabled=false; metrics=true; }
+    if (scenario=="off-retry") cv_composite_force=g_bOutputHDREnabled=true;
     if (scenario=="no-mode") {
         g_DRM.current.mode_id.reset();
         changeMode();
@@ -1071,9 +1100,9 @@ static void standardTrace() {
         return;
     }
     if (scenario=="ring-full") blockRing=true;
-    else if (scenario=="missing-fb") { failedImport=true; prepareResults={-EINVAL}; }
+    else if (scenario=="missing-fb") failedImport=true;
     else if (scenario=="failed-retry") { changeMode(); prepareResults={-EINVAL,-EIO}; }
-    else if (scenario=="retry") { changeMode(); prepareResults={-EINVAL,0}; }
+    else if (scenario=="retry" || scenario=="off-retry") { changeMode(); prepareResults={-EINVAL,0}; }
     else if (scenario=="busy") reject=-EBUSY;
     else if (scenario=="denied") reject=-EACCES;
     else if (scenario=="inline-flip") inlineFlip=badCrtc=true;
@@ -1084,29 +1113,34 @@ static void standardTrace() {
     } else if (reject) {
         assert(outcome==int(PaintOutcome_t::Failed) && requestedFB && rollbacks==1);
         assert(beforeFlip==id(g_DRM.m_VisibleFbIds) && !connector.feedback.CurrentPresentsInFlight());
-    } else if (scenario=="retry") {
-        assert(requestedFB==id(base) && string_view(hold)=="retry-owner");
+    } else if (scenario=="retry" || scenario=="off-retry") {
+        checkRetry();
+        assert(observed.eKind==Kind::Real && observed.ulCompositeSeqNo==submitSeq);
     } else if (inlineFlip) {
         assert(requestedFB==compositeId && flips==2);
     } else {
         assert(!requestedFB && attempts.size()==2 && polls==1 && dirtied==1 && rollbacks==2);
+        assert(outcome==int(PaintOutcome_t::Failed) && id(g_DRM.m_VisibleFbIds)==beforeFlip);
+        assert(attempts.back()==(candidate?compositeId:id(base)));
     }
 }
 int main(int argc,char **argv) {
-    assert(argc==2);
+    candidate=argc==3 && string_view(argv[2])=="--candidate";
+    assert(argc==2 || candidate);
     scenario=argv[1];
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     hybrid=scenario=="hybrid" || scenario=="early" || scenario=="late" || scenario=="race" || scenario=="inflight"
            || scenario=="overlay" || scenario.starts_with("gen-");
     bidir=scenario.starts_with("bidir");
+    if (scenario=="direct" || scenario=="off-retry") { enabled=false; metrics=true; }
     g_DRM.pending.mode_id=g_DRM.current.mode_id=make_shared<BackendBlob>();
-    for (unsigned i=0;i<(scenario=="direct"?3:fg::output_ring_size_for_multiplier(g_nFramegenMultiplier));++i)
+    for (unsigned i=0;i<(enabled?fg::output_ring_size_for_multiplier(g_nFramegenMultiplier):3);++i)
         g_output.outputImages.emplace_back(new CVulkanTexture(100+i));
     if (hybrid || bidir)
         for (unsigned i=0;i<2*g_nFramegenMultiplier;++i)
             g_output.framegenOutputImages.emplace_back(new CVulkanTexture(500+i));
     // Force the output ring to skip one pinned image when generation is active.
-    Tex pin=scenario=="direct"?nullptr:g_output.outputImages[1];
+    Tex pin=enabled?g_output.outputImages[1]:nullptr;
     advance(target);
     if (hybrid) hybridTrace();
     else if (bidir) delayedTrace();

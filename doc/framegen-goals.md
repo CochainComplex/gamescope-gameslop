@@ -228,12 +228,34 @@ idle repeat decision to the fork's VRR hybrid state would reuse the last
 real composite after the generated frame became visible. The fork itself
 leaves the generated image visible on that idle tick.
 
-**1B acceptance criteria.** Resolve the two retry mismatches first. After
-one rollback and one retry, require the selected, requested and visible
-framebuffers to agree on a matching flip. Preserve the tag, repaint carrier,
-sequence note and wait counts. Keep failed retries, direct fallback and
-the other four holds under observation. Test the candidate separately from
-this frozen replay before DRM-enabled build and native display qualification.
+### 1B. Keep the selected image through a DRM mode retry
+
+After rollback, retry the same scanout description once. The composite
+inputs may belong to a newer real frame than the selected delayed output.
+If the output cannot be imported or the restored mode rejects it, keep
+the previous image visible and follow the existing failure path. A failed
+direct scanout can still fall back to a newly composed image.
+
+Run under the same conditions as 1A. Only `CDRMBackend::Present` comes
+from the checkout. The report records its source file hash and range under
+`worktree:src/Backends/DRMBackend.cpp`. All other production inputs stay pinned.
+
+```sh
+python3 tests/drm_ownership/replay.py --candidate > /tmp/gamescope-drm-candidate.json
+```
+
+The offline check reduced the two successful retry mismatches to zero.
+Both attempts selected the same framebuffer and the matching flip made
+it visible. Across the 347 shared steps, only the retried framebuffer,
+its successful submission and visibility, and the two resolved holds
+changed. Tags, repaint carriers, 323 sequence notes, 323 composite waits
+and 324 KMS waits matched. An additional two-step case checks forced
+composition with frame generation off and PQ output metadata.
+
+**Overall qualification remains on hold.** The three unsubmitted paints
+and the rejected bidirectional endpoint still reproduce. `--candidate
+--qualify` exits 2 while any hold remains. Native mode recovery, GPU
+synchronization, physical frame pacing and latency need separate evidence.
 
 ## 2. Establish binary cost before restructuring
 

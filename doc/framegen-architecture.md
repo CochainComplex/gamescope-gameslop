@@ -163,6 +163,14 @@ no Vulkan resources. The module map below is a summary; the maintained source ma
 | `numeric.hpp`, `types.hpp` | shared numeric helpers and enums/value types |
 | `device.cpp` | `CVulkanDevice` framegen queue, completion, command-buffer retirement, timestamps |
 | `atomic_file.cpp/.hpp` | unique staging-file, checked close and atomic rename for captures and profiles |
+| `capture_file.cpp/.hpp` | field and colour capture file output from borrowed CPU readback planes |
+| `net_profile_io.cpp/.hpp` | reading learned-weight files and classifying them (loaded, unreadable, profile, malformed) |
+| `color_probe.hpp` | held-out colour capture: reference/endpoint selection |
+| `learning.hpp` | online-training cadence: one decision per real pair, shared by foreground and idle work |
+| `hud_history.hpp` | pure decisions for keeping the HUD out of real-frame history |
+| `gpu_diagnostics.hpp` | presenter/renderer GPU identity and evidence shown in the HUD |
+| `vblank.hpp` | next display vblank on the host-phase grid (`framegen_next_vblank_ns`) |
+| `backend_contract.*`, `compute_job.hpp`, `training_dispatch.hpp`, `training_report.*` | contracts for the standalone compute tools; not included by the renderer. See [`tools/framegen-compute`](../tools/framegen-compute/README.md) |
 
 `src/framegen/device.cpp` contains the `CVulkanDevice`
 framegen queue, completion, command-buffer retirement, and GPU timestamp methods
@@ -372,7 +380,7 @@ The first five rows are the **non-motion shaders**: four extrapolate variants (`
 |---|---|---|---|---|---|
 | **Extrapolate LDS fp32** (`cs_framegen_extrapolate.comp`) | `delta = cur−prev`; `strength = u_strength·(1−smoothstep(0.08,0.40,motion))`, `motion = max(\|Δr\|,\|Δg\|,\|Δb\|)`; `predicted = cur + delta·strength`; full 3×3 neighbor clamp; **no [0,1] clamp**; alpha = `cur.a` | 10×10 LDS apron `s_cur[100]` of CURRENT only, staged once/group; diagonals add LDS reads but no image traffic | non-NVIDIA integer targets | preserves diagonal/thin motion better; halos bounded by suppression + neighbor clamp | Default (chosen by GPU) |
 | **Extrapolate direct** (`_extrapolate_direct.comp`) | **bit-identical** to LDS fp32 | no LDS / no barrier; neighbors via `texelFetch` straight from texture cache | current measured NVIDIA override (`vendorID==0x10DE`) | identical output; **~30–37% faster** on the measured NVIDIA path (measured) (large L2 makes the apron pure overhead); also beats fp16 there | Default on NVIDIA |
-| **Extrapolate fp16** (`_extrapolate_fp16.comp`) | same math, `f16vec3` ALU; push uploaded fp32 then cast; alpha never demoted | **LDS apron stays vec4 fp32** — only ALU is fp16, bandwidth unchanged, so upside is capped | `supportsShaderFloat16 && !floatTarget`, non-NVIDIA | fp16 range/precision bands scRGB highlights → **gated off for float targets** | Default where eligible |
+| **Extrapolate fp16** (`_extrapolate_fp16.comp`) | same math, `f16vec3` ALU; push uploaded fp32 then cast; alpha never demoted | **LDS apron stays vec4 fp32** — only ALU is fp16, bandwidth unchanged, so upside is capped | `supportsShaderFloat16 && !floatOutput`, non-NVIDIA | fp16 range/precision bands scRGB highlights → **gated off for float targets** | Default where eligible |
 | **Extrapolate pair (+ pair_fp16)** (`_extrapolate_pair.comp`) | writes TWO slots from one dispatch; suppress term + neighbor min/max computed **once** and shared | halves the two full-res history reads across the pair | a submission carries two or more slots (classic and bidir batches); not used by the one-slot causal scheduler | same quality; halves history bandwidth across the pair | Used whenever a batch has two or more slots |
 | **Blend** — DEBUG ONLY (`cs_framegen_blend.comp`) | `mix(prev, cur, phase)` full vec4 **including alpha**; **INTERPOLATION**; no suppression/rectification | normalized-coord **bilinear** `texture()` (the only framegen shader using sampler filtering) | `eff.mode==Blend` only | structurally violates FORWARD-ONLY (§0) → judder; reference lever | Debug only |
 | **Motion warp** | forward luma pyramid + hierarchical match + constant-velocity warp | no reverse field, stats, or ML dispatches | `eff.pipeline==Warp` | cheapest motion-compensated pipeline; default | Opt-in mode, default pipeline |
@@ -1297,7 +1305,8 @@ cache hit.
 
 - **Dispatch selection** `framegen_dispatch_for_format` — single-slot **format-keyed
   cache**, computed once per drmFormat. Its pure capability mapping lives in
-  `src/framegen/dispatch_policy.hpp`: `useFp16 = supportsShaderFloat16 && !isFloatFormat`;
+  `select_dispatch_policy` in `src/framegen/dispatch_policy.hpp`:
+  `useFp16 = supportsShaderFloat16 && !floatOutput && !bPreferDirect`;
   `useR16FLuma` picks the luma format + `MOTION_LUMA_PAIR` vs `_RGBA`; `motionSupported = ABGR16161616F
   sampled+storage`. **Measured vendor override:** `vendorID==0x10DE` currently forces
   `useFp16=false` and `extrapolate=DIRECT` — but **deliberately leaves `extrapolatePair` on its
@@ -1448,7 +1457,7 @@ Open items and standing caveats come first; closed items are kept at the end for
   so `Motion-x4 → Extrapolate-x4 → x3 → x2` with no Motion-x3/x2 rung.
 - **Descriptor ring has no completion tracking** — safety rests entirely on the one-batch-in-flight
   guard; the `k_uFramegenDescriptorSets` size is dispatch-capacity margin, not a substitute for ownership tracking.
-- **`nMaxDegradeSteps`** is threaded through `framegen_submit_batch`, `framegen_submit_planned` and `framegen_vrr_hybrid_submit`, where it appears only in the generation debug log. The ladder logic itself consumes it in `framegen_record_real_frame` (guard, recovery and recovery-blocked logs).
+- **`nMaxDegradeSteps`** is threaded through `framegen_submit_batch`, `framegen_submit_planned` and `framegen_vrr_hybrid_submit`, where it appears only in the generation debug log. The ladder logic itself consumes it in `framegen_evaluate_real_ladder`, called from `framegen_record_real_frame` (guard, recovery and recovery-blocked logs). The causal path applies its own limit, `nMaxCausalDegradeSteps`.
 - **Idle-refill runaway** is bounded only by the 1.5 strength clamp + `nMaxSlots` cap + the 250 ms
   `idle_frame_gap` invalidation.
 - **sRGB-view naming** — history is bound with `setTextureSrgb(true)`, which selects

@@ -45,7 +45,7 @@ upstream is. third_party/ZLUDA keeps its own licence (MIT or Apache-2.0).
 
 The COM method declarations and interface identifiers in `presenter_identity.hpp`
 are reduced and renamed adaptations of DXVK's
-[`src/dxgi/dxgi_interfaces.h`](https://github.com/doitsujin/dxvk/blob/master/src/dxgi/dxgi_interfaces.h).
+[`src/dxgi/dxgi_interfaces.h`](https://github.com/doitsujin/dxvk/blob/master/src/dxgi/dxgi_interfaces.h). <!-- repowise-drift-ignore -->
 The Vulkan UUID/PCI selection and diagnostics around them are local code. The
 following notice is retained verbatim from `dxvk/LICENSE` in the pinned RedDukeDev
 source, also matching [DXVK's licence](https://github.com/doitsujin/dxvk/blob/master/LICENSE).

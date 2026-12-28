@@ -4282,8 +4282,8 @@ namespace gamescope
 
 				xwm_log.errorf("Failed to prepare 1-layer flip (%s), trying again with previous mode if modeset needed", strerror( -ret ));
 
-				// Try once again to in case we need to fall back to another mode.
-				ret = drm_prepare( &g_DRM, bAsync, &compositeFrameInfo );
+				// Roll back the mode, but keep the selected scanout image (which may be a delayed frame).
+				ret = drm_prepare( &g_DRM, bAsync, &presentCompFrameInfo );
 
 				// Happens when we're VT-switched away
 				if ( ret == -EACCES )

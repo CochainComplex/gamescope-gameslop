@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Replay pinned CPU decisions. --qualify also fails on known baseline violations."""
+"""Replay pinned CPU decisions or compare the checkout's DRM Present against them."""
 from hashlib import sha256
+from itertools import zip_longest
 from pathlib import Path
 import argparse
 import json
@@ -26,14 +27,26 @@ COMMON = ['-std=c++20', '-UNDEBUG', '-Wall', '-Wextra', '-Werror',
           '-Wno-unused-parameter', '-Wno-missing-field-initializers']
 
 
-def materialize(tmp):
-    """Emit only verbatim fragments at immutable revisions. Keep original diagnostics."""
+def present_range(lines):
+    """Delimit the live method independently of the frozen line numbers."""
+    begin = '\t\tvirtual int Present( const FrameInfo_t *pFrameInfo, bool bAsync )\n'
+    end = '\t\tvirtual void DirtyState( bool bForce, bool bForceModeset ) override\n'
+    if lines.count(begin) != 1 or lines.count(end) != 1:
+        raise ValueError('missing or ambiguous DRM Present boundary')
+    return lines.index(begin) + 1, lines.index(end)
+
+
+def materialize(tmp, candidate=False):
+    """Only Present varies. Keep rollback, commit, renderer and scheduler pinned."""
     blobs, manifest = {}, {}
 
     def read(rev, path):
         key = rev + ':' + path
         if key not in blobs:
-            blobs[key] = sp.check_output(['git', '--no-replace-objects', 'show', key], cwd=ROOT)
+            if rev == 'worktree':
+                blobs[key] = (ROOT / path).read_bytes()
+            else:
+                blobs[key] = sp.check_output(['git', '--no-replace-objects', 'show', key], cwd=ROOT)
             manifest[key] = dict(sha256=sha256(blobs[key]).hexdigest(), ranges=[])
         return key, blobs[key]
 
@@ -46,10 +59,15 @@ def materialize(tmp):
 
     def fragment(m):
         valve, name, first, last = m.groups()
-        rev, path = VALVE if valve else FORK, FILES[name]
+        rev = VALVE if valve else FORK
+        if name == 'present':
+            name = 'drm'
+            if candidate:
+                rev = 'worktree'
+        path = FILES[name]
         key, data = read(rev, path)
         lines = data.decode().splitlines(keepends=True)
-        a, b = int(first), int(last)
+        a, b = present_range(lines) if rev == 'worktree' else (int(first), int(last))
         if not 1 <= a <= b <= len(lines):
             raise ValueError(m.group())
         manifest[key]['ranges'].append([a, b])
@@ -58,18 +76,22 @@ def materialize(tmp):
 
     template = TEMPLATE.read_text()
     source = re.sub(r'^// @(Valve/)?(\w+) (\d+)-(\d+)$', fragment, template, flags=re.M)
-    if '// @' in source:
-        raise ValueError('unexpanded source fragment')
+    if '// @' in source or template.count('// @present ') != 1:
+        raise ValueError('missing or unexpanded source fragment')
     (tmp / 'fixture.cpp').write_text(source)
     return manifest
 
 
-def run(tmp, compiler, flags):
+def run(tmp, compiler, flags, candidate=False):
     cmd = [compiler, *COMMON, *flags, 'fixture.cpp', '-o', 'replay']
     sp.run(cmd, check=True, cwd=tmp, timeout=100)
     results = {}
-    for case in CASES:
-        output = sp.check_output(['./replay', case], text=True, cwd=tmp, timeout=10)
+    cases = CASES + ['off-retry'] if candidate else CASES
+    for case in cases:
+        argv = ['./replay', case]
+        if candidate:
+            argv.append('--candidate')
+        output = sp.check_output(argv, text=True, cwd=tmp, timeout=10)
         rows = [dict(word.split('=', 1) for word in line.split()) for line in output.splitlines()]
         if not rows or rows[-1].get('case') != case:
             raise RuntimeError(case)
@@ -95,26 +117,64 @@ def check_sequence_control(tmp):
         raise RuntimeError('newest-sequence mutation escaped the oracle')
 
 
+def compare_traces(expected, actual, label):
+    """Report the first differing event or summary, including changed fields."""
+    for name, ref in expected.items():
+        got = actual[name]
+        rows = zip_longest(ref['events'], got['events'], fillvalue={})
+        for before, after in [*rows, (ref['summary'], got['summary'])]:
+            if before != after:
+                delta = {k: (before.get(k), after.get(k)) for k in before.keys() | after.keys()
+                         if before.get(k) != after.get(k)}
+                step = before.get('step', after.get('step', 'summary'))
+                raise RuntimeError(f'{label}: {name} {step}: expected/actual {delta}')
+
+
+def retry_expectations(baseline):
+    """Only the second prepare and its successful scanout may change."""
+    for name in ('retry', 'bidir-retry', 'failed-retry', 'missing-fb'):
+        expected = baseline[name]
+        event = expected['events'][-1]
+        event['retry'] = event['selected']
+        if name in ('retry', 'bidir-retry'):
+            event['requested'] = event['visible'] = event['selected']
+            expected['summary']['hold'] = 'none'
+    return baseline
+
+
+def replay(tmp, candidate):
+    """Require every compiler configuration to reproduce the same actions."""
+    cases = None
+    builds = []
+    for compiler, flags in BUILDS:
+        result = run(tmp, compiler, flags, candidate)
+        if cases is not None:
+            compare_traces(cases, result, ' '.join([compiler, *flags]))
+        cases = result
+        builds.append([sp.check_output([compiler, '--version'], text=True).splitlines()[0],
+                       *COMMON, *flags])
+    check_sequence_control(tmp)
+    return cases, builds
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--qualify', action='store_true')
+    parser.add_argument('--candidate', action='store_true',
+                        help='compare live DRM Present with the pinned fork')
+    parser.add_argument('--qualify', action='store_true', help='exit 2 on any remaining hold')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
-        sources = materialize(tmp)
+        if args.candidate:
+            materialize(tmp)
+            baseline = run(tmp, *BUILDS[0])
+        sources = materialize(tmp, args.candidate)
         hashes = {p.name: sha256(p.read_bytes()).hexdigest()
                   for p in (HERE / 'replay.py', TEMPLATE)}
         hashes['materialized.cpp'] = sha256((tmp / 'fixture.cpp').read_bytes()).hexdigest()
-        cases = None
-        builds = []
-        for compiler, flags in BUILDS:
-            result = run(tmp, compiler, flags)
-            if cases is not None and cases != result:
-                raise RuntimeError('semantic traces differ: ' + compiler + ' ' + str(flags))
-            cases = result
-            builds.append([sp.check_output([compiler, '--version'], text=True).splitlines()[0],
-                           *COMMON, *flags])
-        check_sequence_control(tmp)
+        cases, builds = replay(tmp, args.candidate)
+        if args.candidate:
+            compare_traces(retry_expectations(baseline), cases, hashes['materialized.cpp'])
     holds = {k: v['summary']['hold'] for k, v in cases.items() if v['summary']['hold'] != 'none'}
     if cases['hybrid']['summary']['stale'] != '1':
         raise RuntimeError('no discriminating repeat counterexample')
