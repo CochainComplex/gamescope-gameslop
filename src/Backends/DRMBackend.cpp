@@ -4054,9 +4054,11 @@ namespace gamescope
 				m_bWasPartialCompositing = false;
 				m_bWasCompositing = true;
 
+				// Consuming a queued image can select a delayed real frame. Without
+				// a commit its sequence must not retire the requests it carries.
 				int ret = drm_prepare( &g_DRM, bAsync, &generatedFrameInfo );
 				if ( ret == -EACCES )
-					return 0;
+					return -EAGAIN;
 				if ( ret != 0 )
 				{
 					drm_log.errorf( "Failed to prepare generated frame flip: %s", strerror( -ret ) );
@@ -4077,7 +4079,7 @@ namespace gamescope
 				if ( ret == 0 )
 					bDoComposite = false;
 				else if ( ret == -EACCES )
-					return 0;
+					return ret;
 				else if ( g_DRM.needs_modeset )
 					g_DRM.pending.mode_id = pPendingModeId;
 			}
@@ -4268,16 +4270,18 @@ namespace gamescope
 
 			int ret = drm_prepare( &g_DRM, bAsync, &presentCompFrameInfo );
 
-			// Happens when we're VT-switched away
+			// Like direct scanout, end the failed base paint on VT loss.
+			// Deferring it would re-composite on idle wakes until pause arrives.
 			if ( ret == -EACCES )
-				return 0;
+				return ret;
 
 			if ( ret != 0 )
 			{
 				if ( g_DRM.current.mode_id == 0 )
 				{
 					xwm_log.errorf("We failed our modeset and have no mode to fall back to! (Initial modeset failed?): %s", strerror(-ret));
-					return 0;
+					// A display state change requests a fresh paint. Don't report a flip.
+					return ret;
 				}
 
 				xwm_log.errorf("Failed to prepare 1-layer flip (%s), trying again with previous mode if modeset needed", strerror( -ret ));
@@ -4287,7 +4291,7 @@ namespace gamescope
 
 				// Happens when we're VT-switched away
 				if ( ret == -EACCES )
-					return 0;
+					return ret;
 
 				if ( ret != 0 )
 				{
@@ -4305,7 +4309,7 @@ namespace gamescope
 				}
 			}
 
-			return Commit( &compositeFrameInfo );
+			return Commit( &presentCompFrameInfo );
 		}
 
 		virtual void DirtyState( bool bForce, bool bForceModeset ) override
@@ -4607,6 +4611,11 @@ namespace gamescope
 				// Wait for bPendingFlip to change from true -> false.
 				drm->uPendingFlipCount.wait( uNewPendingFlipCount );
 				assert( drm->uPendingFlipCount == 0 );
+
+				// Only the matching CRTC event has moved queued FBs to visible.
+				const auto &tag = m_PresentCtxs[uCurrentPresentCtx].tag;
+				if ( tag.ulPresentToken )
+					vulkan_framegen_bidir_confirm_flip( tag, pFrameInfo->layers.get( 0 ).tex );
 			}
 
 			return ret;

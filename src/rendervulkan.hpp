@@ -632,6 +632,10 @@ bool vulkan_framegen_bidir_active();
 // timeline back to live (dropping stale pending entries) when a composite
 // bypasses the queue (framegen dormant, prime frame, scene change).
 gamescope::Rc<CVulkanTexture> vulkan_framegen_bidir_flip_texture( gamescope::Rc<CVulkanTexture> pComposite );
+// On the compositor thread after a matching KMS flip, promote the selected
+// layer to the bidir hold owner. Selection alone cannot establish visibility.
+void vulkan_framegen_bidir_confirm_flip( const gamescope::FramegenPresentTag_t &tag,
+	const gamescope::Rc<CVulkanTexture> &pImage );
 // Bidir active and nothing queued: the next same-base composite is flipped live.
 bool vulkan_framegen_bidir_queue_drained();
 // What the bidir paint since the last call reported (PaintReport_t), then reset;

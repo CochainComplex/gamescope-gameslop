@@ -8433,10 +8433,16 @@ struct FramegenHistory_t
 	uint64_t ulBidirDisplayChainGeneration = 0;
 	bool bBidirProvenanceInitialized = false;
 	bool bBidirSourceTimestampsReliable = false;
-	// The display opportunity the last queue front was shown at: one queue entry
+	// The display opportunity the last front was selected for: one queue entry
 	// per opportunity. Cleared with the queue.
 	uint64_t ulBidirLastFrontOpportunityNs = 0;
 	gamescope::Rc<CVulkanTexture> bidirLastOutput;
+	// KMS holds repeat the confirmed image. A generated image shares its
+	// endpoint's id and sequence but can't prove the endpoint was shown.
+	uint64_t ulBidirSelectedToken = 0;
+	uint64_t ulBidirOutputRealId = 0;
+	uint64_t ulBidirOutputSeqNo = 0;
+	uint64_t ulBidirShownRealId = 0;
 	// The newest real frame that entered the bidir timeline, queued or flipped
 	// live; a new translation never queues it again. Real frame ids only grow.
 	uint64_t ulBidirConsumedFrameId = 0;
@@ -9763,6 +9769,22 @@ static uint64_t framegen_bidir_opportunity_ns()
 	return framegen_next_vblank_ns();
 }
 
+// Compare the pair's timing inputs with the previous sample before replacing
+// it. A change of grid, display chain or timestamp source invalidates the plan.
+static bool framegen_bidir_update_timing_source( uint64_t ulVblankIntervalNs, bool bSourceTimestampsReliable )
+{
+	const uint64_t ulDisplayChainGeneration = g_framegenPresentState.displayTiming.generation;
+	const bool bInvalidate = g_framegenHistory.ulBidirGridIntervalNs != ulVblankIntervalNs
+		|| g_framegenHistory.ulBidirDisplayChainGeneration != ulDisplayChainGeneration
+		|| ( g_framegenHistory.bBidirProvenanceInitialized
+			&& g_framegenHistory.bBidirSourceTimestampsReliable != bSourceTimestampsReliable );
+	g_framegenHistory.ulBidirGridIntervalNs = ulVblankIntervalNs;
+	g_framegenHistory.ulBidirDisplayChainGeneration = ulDisplayChainGeneration;
+	g_framegenHistory.bBidirProvenanceInitialized = true;
+	g_framegenHistory.bBidirSourceTimestampsReliable = bSourceTimestampsReliable;
+	return bInvalidate;
+}
+
 // What the presenter knows at ulOpportunityNs, for the presenter and the
 // planner alike (bidir_front_inputs). A decision taken before the compositor
 // woke for the opportunity (a paint between vblanks) still had budget left for
@@ -9902,7 +9924,32 @@ static void framegen_bidir_note_consumed( uint64_t ulRealFrameId )
 		std::max( g_framegenHistory.ulBidirConsumedFrameId, ulRealFrameId );
 }
 
-// Shows the queue front at ulOpportunityNs as pImage (its own texture, or that
+// The prepared layer pins the candidate through DRM's synchronous Commit.
+// A skipped or rejected attempt never confirms its token. Nested presentation
+// has no synchronous flip boundary and keeps its selection-time ownership.
+static void framegen_bidir_select_output( const gamescope::Rc<CVulkanTexture> &pImage )
+{
+	if ( GetBackend()->OwnsKMSPresentTiming() )
+		g_framegenHistory.ulBidirSelectedToken = g_framegenPresentState.pendingTag.ulPresentToken;
+	else
+		g_framegenHistory.bidirLastOutput = pImage;
+}
+
+void vulkan_framegen_bidir_confirm_flip( const gamescope::FramegenPresentTag_t &tag,
+	const gamescope::Rc<CVulkanTexture> &pImage )
+{
+	if ( !tag.ulPresentToken || tag.ulPresentToken != g_framegenHistory.ulBidirSelectedToken )
+		return;
+
+	g_framegenHistory.ulBidirSelectedToken = 0;
+	g_framegenHistory.bidirLastOutput = pImage;
+	g_framegenHistory.ulBidirOutputRealId = tag.ulRealFrameId;
+	g_framegenHistory.ulBidirOutputSeqNo = tag.ulCompositeSeqNo;
+	if ( tag.eKind == gamescope::FramegenPresentKind_t::Real || tag.eKind == gamescope::FramegenPresentKind_t::DelayedReal )
+		g_framegenHistory.ulBidirShownRealId = tag.ulRealFrameId;
+}
+
+// Selects the queue front at ulOpportunityNs as pImage (its own texture, or that
 // texture under the live base layer or cursor) and returns pImage. A front whose
 // present image could not be made is dropped and counted.
 static gamescope::Rc<CVulkanTexture> framegen_bidir_present_front( gamescope::Rc<CVulkanTexture> pImage, uint64_t ulOpportunityNs )
@@ -9919,13 +9966,13 @@ static gamescope::Rc<CVulkanTexture> framegen_bidir_present_front( gamescope::Rc
 	}
 
 	g_framegenHistory.ulBidirLastFrontOpportunityNs = ulOpportunityNs;
-	g_framegenHistory.bidirLastOutput = pImage;
 	s_bidirPaintReport.presented = front.bReal ? front.ulCompositeSeqNo : 0u;
 	framegen_select_present_tag(
 		front.bReal ? gamescope::FramegenPresentKind_t::DelayedReal
 			: gamescope::FramegenPresentKind_t::Generated,
 		front.ulPresentRealFrameId, front.ulSlotId, front.ulCompositeSeqNo,
 		gamescope::framegen::display_target_ns( front.ulTargetFlipNs, g_framegenPresentState.displayTiming ) );
+	framegen_bidir_select_output( pImage );
 	const uint64_t ulVblankIntervalNs = framegen_display_interval_ns();
 	if ( front.bReal && gamescope::framegen::bidir_real_on_slot( front.ulTargetFlipNs, ulOpportunityNs, ulVblankIntervalNs ) )
 	{
@@ -10186,12 +10233,10 @@ void vulkan_framegen_discard_generated_frame( const char *reason )
 // A flip that shows no queued entry re-shows the held image, or refreshes the
 // overlays over the frame already on screen. Neither is new content nor
 // endpoint feedback: it is counted as a repeat.
-static void framegen_bidir_select_hold_tag( uint64_t ulOpportunityNs )
+static void framegen_bidir_select_hold_tag( uint64_t ulOpportunityNs, uint64_t ulRealFrameId, uint64_t ulCompositeSeqNo )
 {
 	framegen_select_present_tag( gamescope::FramegenPresentKind_t::Hold,
-		g_framegenPresentState.ulCurrentRealFrameId,
-		framegen_next_present_slot_id(),
-		g_framegenPresentState.ulCurrentRealCompositeSeqNo,
+		ulRealFrameId, framegen_next_present_slot_id(), ulCompositeSeqNo,
 		gamescope::framegen::display_target_ns( ulOpportunityNs, g_framegenPresentState.displayTiming ) );
 }
 
@@ -10209,7 +10254,10 @@ static gamescope::Rc<CVulkanTexture> framegen_bidir_take_front( const gamescope:
 
 	if ( g_framegenHistory.bidirLastOutput != nullptr )
 	{
-		framegen_bidir_select_hold_tag( ulOpportunityNs );
+		const bool bConfirmed = g_framegenHistory.ulBidirOutputRealId != 0;
+		framegen_bidir_select_hold_tag( ulOpportunityNs,
+			bConfirmed ? g_framegenHistory.ulBidirOutputRealId : g_framegenPresentState.ulCurrentRealFrameId,
+			bConfirmed ? g_framegenHistory.ulBidirOutputSeqNo : g_framegenPresentState.ulCurrentRealCompositeSeqNo );
 		return g_framegenHistory.bidirLastOutput;
 	}
 	return pFallback;
@@ -10294,13 +10342,20 @@ static gamescope::Rc<CVulkanTexture> framegen_bidir_select_flip( const gamescope
 		}
 		case BidirFlip_t::RefreshLive:
 		{
+			// A rejected endpoint can leave the queue empty too. Keep the
+			// fresh Real tag if this is its first successful presentation.
+			if ( g_framegenHistory.ulBidirShownRealId != g_framegenPresentState.ulCurrentRealFrameId
+				&& GetBackend()->OwnsKMSPresentTiming() )
+				break;
+
 			// Nothing is queued and this composite latched no new base: it shows
 			// the frame already on screen with the live overlays and cursor, so
 			// flipping it cannot reorder content. Without this an idle game
 			// would never show an overlay update.
-			g_framegenHistory.bidirLastOutput = pComposite;
 			framegen_bidir_note_consumed( g_framegenPresentState.ulCurrentRealFrameId );
-			framegen_bidir_select_hold_tag( ulOpportunityNs );
+			framegen_bidir_select_hold_tag( ulOpportunityNs, g_framegenPresentState.ulCurrentRealFrameId,
+				g_framegenPresentState.ulCurrentRealCompositeSeqNo );
+			framegen_bidir_select_output( pComposite );
 			static uint64_t s_uRefreshDebugLogCounter = 0;
 			if ( FramegenDebugShouldLog( s_uRefreshDebugLogCounter ) )
 				vk_log.infof( "framegen: bidir live refresh (queue drained) id=%" PRIu64,
@@ -10323,7 +10378,7 @@ static gamescope::Rc<CVulkanTexture> framegen_bidir_select_flip( const gamescope
 			vk_log.infof( "framegen: bidir timeline snapped to live, dropped %zu pending frame(s)",
 				nDropped );
 	}
-	g_framegenHistory.bidirLastOutput = pComposite;
+	framegen_bidir_select_output( pComposite );
 	framegen_bidir_note_consumed( g_framegenPresentState.ulCurrentRealFrameId );
 	static uint64_t s_uLiveDebugLogCounter = 0;
 	if ( FramegenDebugShouldLog( s_uLiveDebugLogCounter ) )
@@ -15026,18 +15081,7 @@ static bool framegen_bidir_plan_pair( uint64_t ulPreviousSourceNs,
 		|| g_framegenHistory.currentReal == nullptr )
 		return false;
 
-	const uint64_t ulDisplayChainGeneration =
-		g_framegenPresentState.displayTiming.generation;
-	const bool bInvalidate = g_framegenHistory.ulBidirGridIntervalNs != ulVblankIntervalNs
-		|| g_framegenHistory.ulBidirDisplayChainGeneration != ulDisplayChainGeneration
-		|| ( g_framegenHistory.bBidirProvenanceInitialized
-			&& g_framegenHistory.bBidirSourceTimestampsReliable != bSourceTimestampsReliable );
-	g_framegenHistory.ulBidirGridIntervalNs = ulVblankIntervalNs;
-	g_framegenHistory.ulBidirDisplayChainGeneration =
-		ulDisplayChainGeneration;
-	g_framegenHistory.bBidirProvenanceInitialized = true;
-	g_framegenHistory.bBidirSourceTimestampsReliable =
-		bSourceTimestampsReliable;
+	const bool bInvalidate = framegen_bidir_update_timing_source( ulVblankIntervalNs, bSourceTimestampsReliable );
 
 	const std::vector<FramegenHistory_t::PendingGenerated_t> &pending = g_framegenHistory.pending;
 	const uint64_t ulOpportunityNs = framegen_bidir_opportunity_ns();
@@ -15069,7 +15113,11 @@ static bool framegen_bidir_plan_pair( uint64_t ulPreviousSourceNs,
 			.allowGeneration = bAllowGeneration,
 		} );
 	g_framegenHistory.bidir = step.state;
-	if ( !step.planned )
+	// If even the priming flips were rejected, the timeline has no image
+	// to hold until the first endpoint is due. Keep sampling the delay, but
+	// prime live without queuing work that would later play backwards.
+	if ( !step.planned
+		|| ( g_framegenHistory.bidirLastOutput == nullptr && GetBackend()->OwnsKMSPresentTiming() ) )
 		return false;
 
 	// Before anything of this pair is queued: the step's retargets and drops

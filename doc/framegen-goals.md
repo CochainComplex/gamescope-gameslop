@@ -10,16 +10,46 @@ veto. The other goals remain checks on every change that could affect them.
 The targets below are engineering proposals except where an existing contract
 or automated threshold is identified. They do not change runtime policy.
 
-| Priority | First deliverable | What it unlocks |
+Run three tracks throughout the plan. Develop the fork on `master`, evaluate
+Valve changes on `integration/valve-master` and recover useful work from
+parallel checkouts one change at a time. Review compatibility at each priority.
+Keep an isolated candidate separate from the qualified fork until it passes
+the same checks as a local change.
+
+| Priority | Fork deliverable | Integration work at this priority |
 |---|---|---|
-| 0. Trust the comparison | Pin the fork, reconcile parallel work and reproduce the control build | Distinguish a real regression from a different source tree or missing evidence |
-| 1. Protect frames and their owners | Replay identity, ordering, rejection and retirement through failures | Change policy or ownership without guessing |
-| 2. Establish binary cost | Compare the optimized callers, shaders, interfaces and enabled paths | Isolate a necessary refactor from an optimization |
-| 3. Bound real-frame delay | Locate the first late stage and measure client backpressure | Choose between client, compositor, GPU or display work |
-| 4. Stabilize pacing | Explain lost opportunities, bursts and recovery under load | Budget the time actually available to generate |
-| 5. Increase useful throughput | Show more useful output or lower resource cost at equal service | Spend demonstrated headroom on image quality |
-| 6. Improve moving images | Verify numerical parity, held-out sequences and player preference | Decide which algorithm deserves wider use |
-| 7. Qualify and migrate | Pass affected configurations on the fork and check the Valve integration branch | Ship or roll back one coherent change |
+| 0. Trust the comparison | Pin the fork and reproduce the control build | Refresh the worktree inventory, Valve tip and three-way comparison |
+| 1. Protect frames and their owners | Replay identity, ordering, rejection and retirement through failures | Check DRM reuse, Wayland ownership and swapchain retirement |
+| 2. Establish binary cost | Compare optimized callers, shaders, interfaces and enabled paths | Qualify structural changes separately from algorithm changes |
+| 3. Bound real-frame delay | Locate the first late stage and measure client backpressure | Check where acquire waits move across the client, compositor and GPU |
+| 4. Stabilize pacing | Explain lost opportunities, bursts and recovery under load | Test wakeup and cursor changes under fixed refresh and VRR |
+| 5. Increase useful throughput | Show more useful output or lower resource cost at equal service | Check reuse and queue savings against fresh real progress on each device route |
+| 6. Improve moving images | Verify numerical parity, held-out sequences and player preference | Check scaler, colour and HDR changes at both shader precisions where applicable |
+| 7. Qualify and migrate | Pass every affected configuration | Promote or roll back one coherent change and update the ledger |
+
+Prefer the existing Gamescope mechanism when it meets the fork's contracts.
+Keep deterministic policy separate from mutable GPU state and keep each
+resource with its [lifetime owner](framegen-maintenance.md#source-map).
+Use Repowise to find duplicated policy or costly maintenance work. Preserve
+necessary hot-path complexity when a split would obscure ordering or add work.
+
+## Next checkpoints after the ownership replay
+
+These are proposed in dependency order. [1D passed offline](#1d-repeat-only-a-confirmed-drm-image).
+[1E reproduced two Wayland failures](#1e-nested-wayland-ownership). Resolve
+them separately before promotion. Native presentation, hardware timing and
+migration remain open.
+
+| Checkpoint | Evidence needed to advance |
+|---|---|
+| **1E.1. Wayland attachment lifetime** | Reduce retained pins for skipped attachments from one to zero. Exercise remap, replacement and reattachment while an older host use is outstanding. Keep its pin until aggregate release. |
+| **1E.2. Wayland repeats** | Reduce first presentations tagged Hold from five to zero. Preserve source identity and forward order through delayed, missing and discarded feedback, including reset and recovery. Keep the 1E.1 and DRM controls green. |
+| **1F. Reconcile parallel work** | Refresh the [inventory](#keep-the-fork-reproducible) against current development, including dirty inputs. Account for every candidate and identify its owner, dependencies and rollback point. Require zero unresolved prerequisites for each proposed port. |
+| **2A. Binary comparison** | Apply the [binary checks](#2-establish-binary-cost-before-restructuring) to matched release builds. Explain every interface, hot-path or shader difference before accepting a structural change. |
+| **2B. First isolated Valve candidate** | Evaluate `ff9f6118f` alone. Verify both NIS precision variants rebuild when the shared body changes. Compare both compiled modules, validate all 34 control shader payloads and run the offline suite. Keep HDR changes separate. |
+| **2C. Valve integration checkpoint** | Reproduce the first batch from pinned inputs. Record upstream IDs, fork adaptations, test results, open hardware checks and a rollback revision. Advance the qualified point only after all affected checks pass. |
+| **3A. Matched timing** | When captures resume, run the [first qualification](#decide-what-counts-as-an-improvement) with A/A, OFF, forced-composition OFF where supported and causal Checked ×2. Record noise, budgets and the worst affected workload. |
+| **3B. Locate backpressure** | Correlate each missed slot with client progress, submission, completion observations and display feedback. Identify the first delayed stage or record it as unknown before changing synchronization or scheduling. |
 
 **First controlled workload.** Start with a repeatable scene, fixed output
 rate H and a verified source rate H/2. Use OFF and causal Checked x2. With
@@ -65,6 +95,12 @@ can have been reverted, and a replay can carry the same change under a new
 ID. Check merge results against both parents. Preserve dirty work in place.
 Require zero unresolved dependencies in the unit being moved.
 
+Refresh the ledger when a source checkout or destination changes and before
+each port. Record the source commit or working blob, matching implementation
+on the fork, disposition, evidence and remaining dependencies. Keep the
+original checkout until all unique work and untracked inputs have an
+explicit disposition and a recoverable copy.
+
 **Worktree checkpoint, 2026-12-28.** This inventory predates this plan edit.
 Refresh with `git worktree list --porcelain` and per-checkout
 `git status --short --untracked-files=all` before using it. Counts exclude
@@ -78,6 +114,13 @@ ignored files. No changes were staged in any checkout.
 | gamescope-wip-framegen-tune | `5a4b55b72` | 12 modified and 43 untracked files. Review renderer, HUD documentation and Vapor differences by intent. Check the unique benchmark caveat against original logs. |
 | wt-spatial-learning | `65b6bb6d5` | Clean detached tree. Compared with `bab390758`, only local agent tooling differs. |
 | gamescope-rebase | `6aeca04fe` | Clean but incomplete November trial. Keep separate from the integration branch. |
+
+**Follow-up at `be91ee29e`.** The five previously modified primary files
+match committed blobs. The two logs remain separate. The 1C and 1D edits
+are a newer working change. The individual `health/*` branches showed no
+unmatched non-merge patches against this HEAD. Check retained behavior before
+replaying anything from them. The tuning checkout still has 55 local paths
+to preserve, even where committed history matches.
 
 ### Track Valve independently
 
@@ -114,6 +157,15 @@ Replaying both sides would reintroduce older copies of the work.
    to isolate the cost of adapting to Valve. Run comparable OFF paths against
    stock Valve where possible. Keep fork-only modes on matched fork controls.
    Advance the qualified point only after the affected checks below pass.
+
+At the pinned Valve tip, review resource ownership (`ef7382e06`) and the
+Wayland command thread (`f4e3e13c2`) before asynchronous acquire handling
+(`e0ad8beda`). Check WSI retirement (`2a76b2634`) against outstanding client
+images. Test fixed-refresh wakeups (`309eee74f`) separately. Before taking
+Steam UI idle reuse (`8e0a5beed`), review cursor damage handling (`c8fecc6cb`,
+`32b2b7a65`) and replay real → generated → idle with VRR hybrid. The last
+real composite can differ from the visible image. Recheck each dependency
+against the new tip before selecting a batch.
 
 ### Decide what counts as an improvement
 
@@ -236,9 +288,8 @@ If the output cannot be imported or the restored mode rejects it, keep
 the previous image visible and follow the existing failure path. A failed
 direct scanout can still fall back to a newly composed image.
 
-Run under the same conditions as 1A. Only `CDRMBackend::Present` comes
-from the checkout. The report records its source file hash and range under
-`worktree:src/Backends/DRMBackend.cpp`. All other production inputs stay pinned.
+Run under the same conditions as 1A. At 1B and 1C only `CDRMBackend::Present`
+came from the checkout. See 1D for the current live source boundaries.
 
 ```sh
 python3 tests/drm_ownership/replay.py --candidate > /tmp/gamescope-drm-candidate.json
@@ -252,10 +303,108 @@ changed. Tags, repaint carriers, 323 sequence notes, 323 composite waits
 and 324 KMS waits matched. An additional two-step case checks forced
 composition with frame generation off and PQ output metadata.
 
-**Overall qualification remains on hold.** The three unsubmitted paints
-and the rejected bidirectional endpoint still reproduce. `--candidate
---qualify` exits 2 while any hold remains. Native mode recovery, GPU
-synchronization, physical frame pacing and latency need separate evidence.
+### 1C. Report skipped DRM paints without crediting a presentation
+
+Keep the [runtime contracts](framegen-maintenance.md#non-negotiable-runtime-contracts)
+and the upstream event loop intact. The renderer selects an image. DRM
+reports whether submission proceeded. The compositor applies its existing
+repaint policy. Only matching flip feedback establishes visible ownership.
+
+- If DRM loses access while consuming a queued image, defer the paint.
+  Selection can already have produced a delayed real sequence. Preserve
+  the overlay and force requests until a qualifying real presentation or
+  an explicit drop. Deferral does not put the image back in the queue.
+- On access loss during direct scanout, composition or a mode retry, fail
+  the base paint. Leaving it pending can repeat the work on an idle vblank.
+  A failed initial modeset with no fallback propagates its error. A display
+  change can request another paint without a new client frame.
+
+Run the same `--candidate` check as in 1B. On its 349 shared steps, false
+Presented outcomes fell from three to zero. Both versions made 331 commit
+attempts, 325 composite waits and 326 KMS waits. Retry mismatches stayed
+at zero. Eight more cases cover access loss, pause and recovery. Across all
+37 cases and 489 steps the candidate never reported Presented without a
+request. In delayed recovery the previous framebuffer stayed visible and
+the next real endpoint retired both requests.
+
+One issue remained at 1C. In `bidir-reject` a later Hold could show a
+rejected endpoint for the first time.
+
+### 1D. Repeat only a confirmed DRM image
+
+The renderer consumes a due bidirectional entry once. The prepared layer
+keeps that selection alive through the atomic request. After DRM's existing
+wait for the matching page flip, the compositor thread confirms the selected
+token and image. A failed prepare, rejected request or update without a flip
+event leaves the previous Hold owner intact. Until the first successful
+flip, continue sampling timing and prime live without queuing older frames.
+Nested presentation keeps its existing ownership rules.
+
+A repeat of the held image uses its real ID and composite sequence with a
+fresh presentation token, slot and target. An interpolation can share its
+real endpoint's ID and sequence. Only a confirmed real presentation makes
+a subsequent overlay refresh of that endpoint a repeat.
+
+```sh
+python3 tests/drm_ownership/replay.py --candidate --qualify
+```
+
+Candidate mode reads DRM Present and Commit plus the renderer's bidir owner,
+front selection, consume, flip and pair planning from the checkout. See
+`sources` in the JSON for exact hashes and ranges. Other production slices
+stay pinned. The frozen run without `--candidate` still exits 2 under
+`--qualify` with the six original findings.
+
+**Offline 1D passed** across 50 cases and 1,059 scheduled steps per build.
+The unshown Hold fell from one to zero. On all 489 shared steps, commit
+attempts (451), retries (7), composite waits (449), KMS waits (446) and
+completion queries (54) matched 1C. False Presented outcomes and retry
+owner mismatches stayed at zero. A separate backend-only check exercises
+a successful atomic update without a flip event. Native VT switching, GPU
+retirement, physical pacing and latency still require hardware evidence.
+
+### 1E. Nested Wayland ownership
+
+The [Wayland replay](../tests/wayland_ownership/replay.py) uses the same
+offline prerequisites and campaign lock as 1A. Run each command separately.
+It reads the checkout, checks source slices against the fixed fork and
+records their hashes and ranges. Review the boundaries when those bodies
+change. Keep the failing trace for comparison.
+
+```sh
+python3 -B tests/wayland_ownership/replay.py --qualify
+python3 tests/drm_ownership/replay.py --candidate --qualify
+```
+
+**Offline 1E is HOLD** (exit 2). All three builds agreed across 14 cases
+and 685 steps. In output-space Motion Checked ×2, the nested renderer saves
+the selected image before the host reports presentation. In `late-discard`
+the host discards delayed real token 55 after the next commit. Token 56
+then shows that image for the first time as Hold. In `late-present` the
+original presentation succeeds and the same repeat is valid. Both cases
+made 57 host commits, 55 composite waits and two generation submissions.
+Counting the image at feedback time distinguishes these outcomes.
+
+- Five traces first showed an image as Hold, including one without any
+  client requests. The covered XDG latch path produced zero invented or
+  duplicate client events. There were zero backwards presentations and
+  zero observed reuses before release. Missing feedback stays unknown
+  during the observation window. A discard does not release a buffer.
+- In `remap`, the plane acquired one buffer before the configure guard
+  skipped attachment. That buffer remained busy after replacement and
+  reset. No host release can be expected for an attachment that never
+  happened. Count this separately from premature reuse.
+
+For both corrections compare each trace against its own baseline. Require
+zero new waits, retries or submissions, one generation batch at most, and
+no regressions in client delivery, ordering, buffer reuse or the 50-case
+DRM control. A late outcome must never roll back a newer image. Exercise
+the case where a repeat is already submitted before the original outcome
+arrives. Keep host callbacks, client notifications and image lifetime
+separate. Recheck these boundaries when adapting Valve's Wayland thread.
+The host, configure event, client completion and GPU completion are
+controlled inputs. Live protocol timing, shutdown races, overlays and
+physical presentation still require separate evidence.
 
 ## 2. Establish binary cost before restructuring
 
@@ -412,6 +561,10 @@ established. Reapply the full affected matrix and retain the known-good build,
 settings and profile backup for rollback.
 
 Record one decision per change using the [review perspectives](framegen-review.md).
+Update the worktree ledger after promotion. Record individual ports separately
+from the last fully qualified Valve revision. A single port cannot qualify
+the intervening history.
+If a batch fails, retain the last qualified point and the failing evidence.
 
 ```text
 Change and suspected cause | affected rows and control | rollback

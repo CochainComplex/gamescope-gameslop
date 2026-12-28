@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace fg = gamescope::framegen;
 namespace gamescope {
@@ -101,6 +102,7 @@ static std::deque<int> prepareResults;
 static unsigned compositeId=0;
 static unsigned countWaits=0, commitAccepted=0, flips=0, tick=0;
 static Tag observed;
+static Tag visibleTag;
 static bool rec=false;
 static uint64_t submitSeq=0;
 static unsigned requestedFB=0;
@@ -192,8 +194,11 @@ struct FrameInfo_t {
 };
 struct Backend {
     CDRMConnector *GetCurrentConnector() { return &connector; }
-    bool IsPaused() { return false; }
-    void PollState() { ++polls; }
+    bool OwnsKMSPresentTiming() const { return true; }
+    bool paused=false,changed=false;
+    bool IsPaused() { return paused; }
+    bool PollState() { ++polls; return std::exchange(changed,false); }
+    void OnEndFrame() {}
     void DirtyState(bool force,bool modeset) { assert(force && !modeset); ++dirtied; }
 } backend;
 Backend *GetBackend() { return &backend; }
@@ -243,7 +248,7 @@ struct FramegenHistory_t {
 // @vk 8359-8392
     vector<PendingGenerated_t> pending;
 // @vk 8337-8351
-    Tex bidirLastOutput;
+// @owner 8439-8439
     uint32_t nNextOutputIndex=0;
     const CVulkanTexture *pLastBaseTexture=nullptr;
     fg::BidirTimelineState_t bidir;
@@ -277,24 +282,30 @@ void framegen_metrics_note_bidir_delay(uint64_t) {}
 void framegen_note_too_slow(bool,size_t n) { tooSlow+=n; }
 void vulkan_framegen_metrics_note_repeat() { ++repeats; }
 bool framegen_causal_deadline_enabled() { return enabled; }
-void framegen_causal_submit(uint64_t) { assert(false); }
+// The first failed modeset lacks a pair. The fixed-refresh access-loss
+// traces have no causal anchor. Stop if either reaches submission planning.
+enum class NetLearningSkip { History, OutputPool, NoSlot };
+void framegen_net_note_skip(NetLearningSkip) {}
+uint64_t framegen_predicted_interval_ns() { return 3*T; }
+static bool framegen_causal_submit(uint64_t, bool=false, bool=false);
+// @vk 14396-14411
+    std::abort();
+}
 void framegen_refill_idle() { assert(false); }
 Tex framegen_base_present_composite(Tex,uint64_t,const FrameInfo_t*) { std::abort(); }
 Tex framegen_cursor_present_composite(Tex,uint64_t,const FrameInfo_t*,bool,bool) { std::abort(); }
 // @vk 9245-9263
 // @vk 9634-9637
 // @vk 9730-9737
-// @vk 9755-9942
+// @front 9755-9942
 // @vk 9949-10012
 // @vk 14839-14888
-// @vk 10036-10184
-// @vk 10189-10356
+// @consume 10036-10184
+// @flip 10186-10356
 // @vk 13311-13311
 // @vk 13421-13507
 // @vk 8578-8614
 uint64_t framegen_fixed_slot_target_ns(uint32_t) { std::abort(); }
-enum class NetLearningSkip { History, OutputPool };
-void framegen_net_note_skip(NetLearningSkip) {}
 // @vk 13509-13563
 // @vk 14372-14378
 // @vk 15202-15211
@@ -321,7 +332,7 @@ bool framegen_submit_planned(const FramegenSlotRequest_t *requests, unsigned cou
     return true;
 }
 // @vk 14889-15010
-// @vk 15017-15194
+// @pair 15017-15194
 struct { struct { void add(int) {} } learningSkips; } g_framegenMetricsPendingEvents;
 struct { int begin(uint64_t) { std::abort(); } } g_framegenNetLearningPair;
 bool framegen_net_online_enabled() { return false; }
@@ -332,7 +343,6 @@ void framegen_note_hud_in_history(bool,const char *) {}
 bool framegen_base_record_copy(const Tex &, uint64_t) { std::abort(); }
 // @vk 16537-16583
 bool generateBidir=false;
-uint64_t framegen_predicted_interval_ns() { return 3*T; }
 // @vk 16707-16716
 // @vk 16329-16349
     constexpr uint64_t ulVblankIntervalNs=T;
@@ -468,6 +478,7 @@ static void deliver() {
     assert(id(g_DRM.m_QueuedFbIds)==requestedFB);
     auto check=[&] {
         assert(id(g_DRM.m_VisibleFbIds)==beforeFlip && id(g_DRM.m_QueuedFbIds)==requestedFB);
+        if (candidate && bidir) assert(id(g_framegenHistory.bidirLastOutput)==beforeFlip);
         assert(g_DRM.uPendingFlipCount.value==1 && m.nCount==0 && nudges==int(flips));
     };
     if (badCrtc) {
@@ -488,7 +499,15 @@ static void deliver() {
     ctx=nullptr;
     nowNs=flipNs+10'000;
 }
+static unsigned noEventCommits=0;
 int drmModeAtomicCommit(int fd,int *req,unsigned flags,DRMPresentCtx *pending) {
+    if (candidate && bidir) assert(id(g_framegenHistory.bidirLastOutput)==beforeFlip);
+    if (scenario=="bidir-no-event" && !g_DRM.pCRTC) {
+        assert(flags==DRM_MODE_ATOMIC_NONBLOCK && !*req && !ctx && !g_DRM.uPendingFlipCount.value);
+        assert(g_DRM.m_QueuedFbIds.empty() && g_DRM.m_FbIdsInRequest.empty());
+        ++noEventCommits;
+        return 0;
+    }
     unsigned expected=DRM_MODE_ATOMIC_NONBLOCK|DRM_MODE_PAGE_FLIP_EVENT;
     if (modeChange) expected|=DRM_MODE_ATOMIC_ALLOW_MODESET;
     assert(fd==9 && flags==expected && *req>0 && !ctx);
@@ -527,7 +546,7 @@ struct DRM:Backend {
 #define vulkan_framegen_note_present_composite_seqno observe_note
 // @present 3939-4309
 #undef vulkan_framegen_note_present_composite_seqno
-// @drm 4482-4613
+// @commit 4482-4613
 } display;
 #undef defer
 #undef drm_rollback
@@ -614,6 +633,8 @@ PaintOutcome_t paint_all(Focus *,bool async) {
     layer->ulCommitID=clientId;
     layer->acquireReadyTimeNs=nowNs-10'000;
 // @sc 3204-3205
+    const bool bValidContents=true;
+// @sc 3426-3427
 // @sc 3544-3550
     return eOutcome;
 }
@@ -637,8 +658,14 @@ void schedule(bool vblank,bool bIsVBlankFromTimer) {
         outcome=int(eOutcome);
         lastReport=report;
 // @sc 11054-11056
-    if (repaintIteration.ended) hasRepaint=false;
+// @sc 11536-11540
+    }
 // @sc 11548-11549
+}
+static void displayChanged() {
+    backend.changed=true;
+// @sc 11347-11349
+    }
 }
 
 // Compare the Valve policy *separately*, at identical lookup results for a
@@ -740,7 +767,7 @@ static void step(bool real,bool timerTick=true,bool signalDeadline=false,bool sa
     steamcompmgr_flush_frame_done(&window);
     handle_presented_for_window(&window);
     checkClients();
-    schedule(true,timerTick);
+    schedule(timerTick || hybrid,timerTick);
     checkClients();
 
     const unsigned visible=id(g_DRM.m_VisibleFbIds);
@@ -748,6 +775,7 @@ static void step(bool real,bool timerTick=true,bool signalDeadline=false,bool sa
     assert(accepted==(requestedFB && !reject));
     assert(flips==commitAccepted && countWaits==prevWait+accepted && commits.size()<=1);
     assert(visible==(accepted?requestedFB:beforeFlip));
+    if (candidate && bidir) assert(id(h.bidirLastOutput)==visible);
     assert(!ctx && !g_DRM.uPendingFlipCount.value && g_DRM.req==nullptr && mockReq==-1);
     if (modeChange) {
         assert(g_DRM.pending.mode_id==g_DRM.current.mode_id);
@@ -760,25 +788,27 @@ static void step(bool real,bool timerTick=true,bool signalDeadline=false,bool sa
     assert(notes.size()==(submitSeq?1u:0u) && waits==notes && resetWaits.empty());
     assert(!submitSeq || (submitSeq==notes.front() && id(vulkan_get_last_output_image(false,false))==compositeId));
     assert(submitSeq || !compositeId);
-    if (outcome<0) assert(!submitSeq && !requestedFB && attempts.empty());
+    const bool began=outcome>=0 && !backend.paused;
+    if (!began) assert(!submitSeq && !requestedFB && attempts.empty());
     if (rec) {
-        assert(g_framegenPresentState.ulLastPresentToken==token+(outcome>=0));
+        assert(g_framegenPresentState.ulLastPresentToken==token+began);
         assert(g_framegenPresentState.ulCurrentRealFrameId==inputId+real);
         assert(!submitSeq || g_framegenPresentState.ulCurrentRealCompositeSeqNo==submitSeq);
         const auto &tag=g_framegenPresentState.pendingTag;
-        if (outcome<0) {
+        if (!began) {
             assert(oldPending==g_framegenPresentState.bTagPending && same(oldTag,tag));
         } else if (!requestedFB) {
             assert(g_framegenPresentState.bTagPending && tag.ulPresentToken==token+1);
             assert(!tag.ulCommitSubmitNs);
-            if (wasGenerated) {
-                assert(tag.eKind==(bidir?Kind::DelayedReal:Kind::Generated));
+            if (wasGenerated || (bidir && lastReport.presented)) {
+                assert(tag.eKind==(previousWork?Kind::Generated:Kind::DelayedReal));
                 assert(previousFB==selectedAtPrepare && tag.ulSlotId==previousSlot);
                 assert(tag.ulRealFrameId==previousReal && tag.ulCompositeSeqNo==previousSeq);
                 assert(tag.ulTargetFlipNs==previousTarget);
             } else {
                 assert(tag.eKind==Kind::Real && tag.ulRealFrameId==clientId && !tag.ulSlotId);
-                assert(tag.ulCompositeSeqNo==submitSeq && compositeId==selectedAtPrepare);
+                assert(tag.ulCompositeSeqNo==submitSeq);
+                assert(selectedAtPrepare==(!submitSeq && !attempts.empty()?id(base):compositeId));
             }
         } else assert(!g_framegenPresentState.bTagPending);
     }
@@ -802,11 +832,18 @@ static void step(bool real,bool timerTick=true,bool signalDeadline=false,bool sa
                 assert(std::ranges::find(queries,previousWork)!=queries.end());
                 assert(!lastReport.presented);
             } else assert(lastReport.presented==previousSeq && !previousWork);
+        } else if (candidate && lastReport.verdict==fg::FlipVerdict_t::Older) {
+            assert(observed.eKind==Kind::Hold && selectedAtPrepare==beforeFlip);
+            assert(observed.ulRealFrameId==visibleTag.ulRealFrameId);
+            assert(observed.ulCompositeSeqNo==visibleTag.ulCompositeSeqNo);
+            assert(observed.ulSlotId && observed.ulSlotId!=visibleTag.ulSlotId);
+            assert(observed.ulTargetFlipNs==target && !lastReport.presented);
         } else {
             assert(observed.eKind==Kind::Hold && observed.ulCompositeSeqNo==submitSeq);
         }
-        if (observed.eKind!=Kind::Hold && observed.ulCompositeSeqNo)
+        if ((candidate || observed.eKind!=Kind::Hold) && observed.ulCompositeSeqNo)
             assert(imageSeq.at(selectedAtPrepare)==observed.ulCompositeSeqNo);
+        if (accepted) visibleTag=observed;
         if (accepted && !checkOwner(selectedAtPrepare,requestedFB,visible)) {
             assert(!candidate);
             assert(scenario=="retry" || scenario=="bidir-retry");
@@ -822,8 +859,16 @@ static void step(bool real,bool timerTick=true,bool signalDeadline=false,bool sa
         m.nCount--;
     }
     if (!requestedFB && outcome==int(PaintOutcome_t::Presented)) {
+        assert(!candidate);
         assert(scenario=="bidir-vt" || scenario=="no-mode" || scenario=="gen-vt");
         hold=lastReport.presented?"unsubmitted-retirement":"unsubmitted-presented";
+    }
+    if (outcome==int(PaintOutcome_t::Deferred)) {
+        const auto &it=s_LastRepaintIteration;
+        assert(!requestedFB && !it.ended && !it.held && !it.yielded && !it.retiredThroughSeq);
+        assert(!it.retiredOverlay && !it.retiredForced && hasRepaint==it.in.realRepaint);
+        assert(hasRepaintNonBasePlane==it.in.overlayPending && g_ulForceRepaintRequests==it.in.forcedRequests);
+        assert(it.overlay_carrier()==it.state.overlayCarrierSeq && it.forced_carrier()==it.state.forcedCarrierSeq);
     }
     if (outcome==int(PaintOutcome_t::Failed))
         assert(s_LastRepaintIteration.retiredOverlay && !s_LastRepaintIteration.held);
@@ -900,7 +945,11 @@ static void hybridTrace() {
     if (scenario=="gen-denied") reject=-EACCES;
     if (scenario=="gen-prepare") prepareResults={-EINVAL};
     if (scenario=="gen-defer") prepareResults={-EAGAIN};
-    if (scenario=="gen-vt") prepareResults={-EACCES};
+    if (scenario=="gen-vt" || scenario=="gen-vt-recover") prepareResults={-EACCES};
+    if (scenario=="gen-vt-recover") {
+        hasRepaintNonBasePlane=true;
+        g_ulForceRepaintRequests=1;
+    }
     if (scenario=="overlay") hasRepaintNonBasePlane=true;
     step(false,scenario=="overlay",true);
     assert(h.pending.empty() && !vulkan_framegen_vrr_hybrid_wake_deadline_ns());
@@ -909,11 +958,18 @@ static void hybridTrace() {
         assert((queries==vector<uint64_t>{701,701}) && rollbacks==1);
         assert(id(g_DRM.m_VisibleFbIds)==realFB && !g_output.framegenOutputImages[0]->IsInUse());
         assert(reject ? (requestedFB==500 && observed.eKind==Kind::Generated) : !requestedFB);
-        if (scenario=="gen-defer") {
+        if (scenario=="gen-defer" || (candidate && scenario.starts_with("gen-vt"))) {
             assert(outcome==int(PaintOutcome_t::Deferred) && !s_LastRepaintIteration.ended);
         } else assert(outcome==int(scenario=="gen-vt" ? PaintOutcome_t::Presented : PaintOutcome_t::Failed));
         assert(g_framegenPresentState.bTagPending==!reject);
         reject=0;
+        if (scenario=="gen-vt-recover") {
+            assert(hasRepaintNonBasePlane && g_ulForceRepaintRequests==1);
+            advance(target+T); step(true);
+            assert(requestedFB==compositeId && observed.eKind==Kind::Real && observed.ulRealFrameId==3);
+            assert(!hasRepaintNonBasePlane && !g_ulForceRepaintRequests && !hasRepaint);
+            return;
+        }
         advance(target+T); step(false);
         assert(!requestedFB && id(g_DRM.m_VisibleFbIds)==realFB);
         advance(target+T); step(true);
@@ -979,7 +1035,64 @@ static void checkRetry() {
 
 static void delayedTrace() {
     const auto &h=g_framegenHistory;
+    if (scenario=="bidir-start-reject") {
+        // Even a full delay estimate cannot provide a hold image on startup.
+        reject=-EBUSY;
+        for (unsigned i=0;i<51;++i) {
+            step(true);
+            assert(!h.bidirLastOutput && h.pending.empty() && outcome==int(PaintOutcome_t::Failed));
+            advance(target+2*T);
+        }
+        reject=0;
+        step(true);
+        assert(observed.eKind==Kind::Real && requestedFB==compositeId && h.pending.empty());
+        const auto first=observed.ulRealFrameId;
+        advance(target+2*T); step(true);
+        assert(observed.eKind==Kind::Hold && observed.ulRealFrameId==first);
+        assert(h.pending.size()==1 && h.pending.front().ulPresentRealFrameId>first);
+        advance(h.pending.front().ulTargetFlipNs); step(false);
+        assert(observed.eKind==Kind::DelayedReal && observed.ulRealFrameId>first);
+        return;
+    }
     step(true);
+    if (scenario=="bidir-no-event") {
+        // A successful atomic update without a CRTC doesn't present an image.
+        beforeFlip=requestedFB;
+        g_DRM.pCRTC=nullptr;
+        advance(target+T);
+        attempts.clear();
+        submitSeq=0;
+        FrameInfo_t frame;
+        auto *layer=frame.layers.push();
+        layer->tex=base;
+        layer->ulCommitID=clientId;
+        vulkan_framegen_begin_present(&frame);
+        assert(!display.Present(&frame,false));
+        assert(noEventCommits==1 && compositeId!=beforeFlip && countWaits==1 && flips==1);
+        assert(id(h.bidirLastOutput)==beforeFlip && id(g_DRM.m_VisibleFbIds)==beforeFlip);
+        assert(!g_displayFeedbackMailbox.nCount && !ctx);
+        std::printf("no_event_commits=%u flips=%u kms_waits=%u visible=%u\n",
+                    noEventCommits,flips,countWaits,beforeFlip);
+        return;
+    }
+    if (scenario=="bidir-live-reject" || scenario=="bidir-refresh-reject") {
+        const bool refresh=scenario=="bidir-refresh-reject";
+        const auto shown=requestedFB;
+        reject=-EBUSY;
+        hasRepaintNonBasePlane=refresh;
+        advance(target+T); step(!refresh);
+        assert(submitSeq && requestedFB==compositeId && requestedFB!=shown);
+        assert(observed.eKind==(refresh?Kind::Hold:Kind::Real) && outcome==int(PaintOutcome_t::Failed));
+        assert(id(h.bidirLastOutput)==shown);
+        reject=0;
+        hasRepaintNonBasePlane=true;
+        advance(target+T); step(false);
+        assert(observed.eKind==(refresh?Kind::Hold:Kind::Real) && id(h.bidirLastOutput)==requestedFB);
+        hasRepaintNonBasePlane=true;
+        advance(target+T); step(false);
+        assert(observed.eKind==Kind::Hold && id(h.bidirLastOutput)==compositeId);
+        return;
+    }
     for (unsigned i=0;i<60 && h.pending.empty();++i) {
         advance(target+2*T);
         step(true);
@@ -995,7 +1108,7 @@ static void delayedTrace() {
     assert(target<firstTarget);
     hasRepaintNonBasePlane=true;
     g_ulForceRepaintRequests=1;
-    generateBidir=scenario=="bidir-mixed";
+    generateBidir=scenario=="bidir-mixed" || scenario.starts_with("bidir-gen-");
     step(true);
     assert(observed.eKind==Kind::Hold && !hasRepaintNonBasePlane && g_ulForceRepaintRequests==1);
     auto carrier=submitSeq;
@@ -1013,17 +1126,29 @@ static void delayedTrace() {
     assert(h.pending.at(endpoint).bReal && h.pending.at(endpoint).ulCompositeSeqNo==carrier && nextId!=firstId);
     advance(firstTarget);
     if (scenario=="bidir-retry") { changeMode(); prepareResults={-EINVAL,0}; }
-    if (scenario=="bidir-reject") reject=-EBUSY;
-    step(true);
-    assert(observed.eKind==Kind::DelayedReal && observed.ulCompositeSeqNo==firstSeq);
-    assert(selectedAtPrepare==firstId && observed.ulCompositeSeqNo!=submitSeq);
+    if (scenario.starts_with("bidir-reject") || scenario=="bidir-consume-reject") reject=-EBUSY;
+    if (scenario.starts_with("bidir-full-vt") || scenario=="bidir-consume-vt") prepareResults={-EACCES};
+    if (scenario=="bidir-inline") inlineFlip=badCrtc=true;
+    const bool consume=scenario.starts_with("bidir-consume-") || scenario=="bidir-gen-endpoint";
+    step(!consume);
+    if (scenario.starts_with("bidir-full-vt")) {
+        assert(submitSeq>carrier && !wasGenerated && selectedAtPrepare==firstId && !requestedFB);
+        assert(lastReport.presented==firstSeq && g_framegenPresentState.pendingTag.ulCompositeSeqNo==firstSeq);
+        // A failed base paint drops its requests, even when it selected an older image.
+        assert(outcome==int(PaintOutcome_t::Failed) && !hasRepaint && !g_ulForceRepaintRequests);
+        assert(!s_LastRepaintIteration.overlay_carrier() && !s_LastRepaintIteration.forced_carrier());
+        if (scenario=="bidir-full-vt") return;
+    }
+    const auto &selection=requestedFB?observed:g_framegenPresentState.pendingTag;
+    assert(selection.eKind==Kind::DelayedReal && selection.ulCompositeSeqNo==firstSeq);
+    assert(selectedAtPrepare==firstId && selection.ulCompositeSeqNo!=submitSeq);
     if (scenario=="bidir-retry") {
         checkRetry();
         assert(s_LastRepaintIteration.retiredThroughSeq==firstSeq);
         assert(s_LastRepaintIteration.overlay_carrier()==carrier && s_LastRepaintIteration.forced_carrier()==carrier);
         return;
     }
-    if (scenario=="bidir-reject") {
+    if (!candidate && scenario=="bidir-reject") {
         assert(rollbacks==1 && id(h.bidirLastOutput)==firstId && beforeFlip!=firstId);
         assert(outcome==int(PaintOutcome_t::Failed) && !s_LastRepaintIteration.overlay_carrier());
         reject=0;
@@ -1034,18 +1159,93 @@ static void delayedTrace() {
         assert(string_view(hold)=="unshown-hold");
         return;
     }
+    if (candidate && (reject || !requestedFB)) {
+        const auto shown=beforeFlip;
+        assert(rollbacks==1 && shown!=firstId && wasGenerated==consume);
+        assert(outcome==int(consume && !reject?PaintOutcome_t::Deferred:PaintOutcome_t::Failed));
+        assert(h.pending.front().ulCompositeSeqNo==carrier);
+        // A consume-only paint hasn't shifted previousReal yet. It remains
+        // the sole owner until the following new base enters history.
+        assert(g_output.outputImages.at(firstId-100)->GetRefCount()==unsigned(consume));
+        if (consume) assert(id(h.previousReal)==firstId);
+        reject=0;
+        advance(target+T);
+        assert(target<nextTarget);
+        step(true);
+        assert(observed.eKind==Kind::Hold && requestedFB==shown && beforeFlip==shown);
+        assert(!lastReport.presented && id(h.bidirLastOutput)==shown);
+        assert(!g_output.outputImages.at(firstId-100)->IsInUse());
+        if (scenario=="bidir-reject") {
+            g_output.framegenOutputImages.emplace_back(new CVulkanTexture(900));
+            reset();
+            assert(!h.bidirLastOutput && h.pending.empty() && resetWaits.empty());
+            assert(id(g_DRM.m_VisibleFbIds)==shown && g_output.outputImages.at(shown-100)->IsInUse());
+            return;
+        }
+        advance(nextTarget); step(false);
+        assert(observed.eKind==Kind::DelayedReal && requestedFB==nextId && lastReport.presented==carrier);
+        assert(s_LastRepaintIteration.retiredThroughSeq==carrier && id(h.bidirLastOutput)==nextId);
+        return;
+    }
     assert(s_LastRepaintIteration.overlay_carrier()==carrier && g_ulForceRepaintRequests==1);
     if (mixed) {
         assert(!h.pending.front().bReal && id(h.pending.front().tex)==500);
+        if (scenario=="bidir-gen-reject") reject=-EBUSY;
+        if (scenario=="bidir-gen-vt") prepareResults={-EACCES};
         advance(firstTarget+T); step(false);
-        assert(observed.eKind==Kind::Generated && requestedFB==500 && !submitSeq && !lastReport.presented);
-        assert(s_LastRepaintIteration.overlay_carrier()==carrier && s_LastRepaintIteration.forced_carrier()==carrier);
+        assert(selectedAtPrepare==500 && !submitSeq && !lastReport.presented);
+        assert((requestedFB?observed:g_framegenPresentState.pendingTag).eKind==Kind::Generated);
         assert(id(h.pending.at(0).tex)==nextId && nextTarget==target+T);
+        if (scenario=="bidir-gen-endpoint") {
+            // Same id and sequence, different content. A displayed interpolation
+            // cannot turn the first successful real presentation into a repeat.
+            assert(requestedFB==500 && h.pending.size()==1);
+            reject=-EBUSY;
+            advance(nextTarget); step(false);
+            assert(observed.eKind==Kind::DelayedReal && requestedFB==nextId && h.pending.empty());
+            assert(visibleTag.eKind==Kind::Generated && visibleTag.ulRealFrameId==observed.ulRealFrameId);
+            assert(visibleTag.ulCompositeSeqNo==observed.ulCompositeSeqNo && id(h.bidirLastOutput)==500);
+            reject=0;
+            hasRepaintNonBasePlane=true;
+            advance(target+T); step(false);
+            assert(observed.eKind==Kind::Real && requestedFB==compositeId && !g_output.framegenOutputImages[0]->IsInUse());
+            return;
+        }
+        if (scenario.starts_with("bidir-gen-")) {
+            const bool shown=scenario=="bidir-gen-hold";
+            assert(g_output.framegenOutputImages[0]->IsInUse()==shown);
+            reject=0;
+            advance(target+T/4); step(true);
+            assert(observed.eKind==Kind::Hold && requestedFB==(shown?500:firstId));
+            advance(nextTarget); step(false);
+            assert(observed.eKind==Kind::DelayedReal && requestedFB==nextId);
+            assert(!g_output.framegenOutputImages[0]->IsInUse());
+            return;
+        }
+        assert(observed.eKind==Kind::Generated && requestedFB==500);
+        assert(s_LastRepaintIteration.overlay_carrier()==carrier && s_LastRepaintIteration.forced_carrier()==carrier);
     }
     advance(nextTarget);
-    if (scenario=="bidir-vt") prepareResults={-EACCES};
+    if (scenario.starts_with("bidir-vt")) prepareResults={-EACCES};
     step(false);
     assert(wasGenerated && !submitSeq && lastReport.presented==carrier && selectedAtPrepare==nextId);
+    if (candidate && scenario.starts_with("bidir-vt")) {
+        // The renderer consumed the front. Its provisional report cannot
+        // retire either carrier until this or a newer real image is shown.
+        assert(outcome==int(PaintOutcome_t::Deferred) && id(g_DRM.m_VisibleFbIds)==firstId);
+        assert(s_LastRepaintIteration.overlay_carrier()==carrier && s_LastRepaintIteration.forced_carrier()==carrier);
+        assert(g_ulForceRepaintRequests==1 && h.pending.size()==1 && h.pending.front().bReal);
+        if (scenario=="bidir-vt-recover") {
+            const auto seq=h.pending.front().ulCompositeSeqNo;
+            assert(seq>carrier);
+            advance(h.pending.front().ulTargetFlipNs); step(false);
+            assert(!submitSeq && observed.eKind==Kind::DelayedReal && observed.ulCompositeSeqNo==seq);
+            assert(outcome==int(PaintOutcome_t::Presented) && s_LastRepaintIteration.retiredThroughSeq==seq);
+            assert(!s_LastRepaintIteration.overlay_carrier() && !s_LastRepaintIteration.forced_carrier());
+            assert(!g_ulForceRepaintRequests && h.pending.empty());
+        }
+        return;
+    }
     assert(!s_LastRepaintIteration.overlay_carrier() && !s_LastRepaintIteration.forced_carrier());
     assert(!g_ulForceRepaintRequests);
     if (scenario=="bidir-vt") {
@@ -1055,15 +1255,62 @@ static void delayedTrace() {
         assert(requestedFB==nextId && observed.eKind==Kind::DelayedReal);
     }
 }
+static void accessLossTrace() {
+    const bool direct=scenario=="direct-vt", retry=scenario=="retry-vt";
+    if (retry) { changeMode(); prepareResults={-EINVAL,-EACCES}; }
+    else prepareResults={-EACCES};
+    step(true);
+    assert(outcome==int(PaintOutcome_t::Failed) && !hasRepaint && !polls && !dirtied);
+    assert(rollbacks==(retry?2:1) && attempts.size()==unsigned(rollbacks));
+    assert(direct ? (!submitSeq && selectedAtPrepare==id(base)) : (submitSeq && selectedAtPrepare==compositeId));
+
+    // Neither an unrelated wake nor an idle vblank should retry the failed base paint.
+    step(false,false);
+    assert(outcome==-1);
+    advance(target+T); step(false);
+    assert(outcome==-1);
+    if (scenario=="vt-pause") {
+        // A fresh request can race the pause notification. Deny it again.
+        hasRepaintNonBasePlane=true;
+        prepareResults={-EACCES};
+        advance(target+T); step(false);
+        assert(outcome==int(PaintOutcome_t::Failed) && !hasRepaintNonBasePlane && rollbacks==2);
+        backend.paused=true;
+        g_ulForceRepaintRequests=1;
+        advance(target+T); step(false);
+        assert(outcome==int(PaintOutcome_t::Failed) && !g_ulForceRepaintRequests);
+        advance(target+T); step(false);
+        assert(outcome==-1);
+        backend.paused=false;
+    }
+    if (retry) changeMode();
+    displayChanged();
+    advance(target+T); step(false);
+    assert(!hasRepaint && outcome==int(PaintOutcome_t::Presented));
+    assert(requestedFB==(direct?id(base):compositeId) && observed.eKind==Kind::Real && observed.ulRealFrameId==2);
+}
 static void standardTrace() {
     if (scenario=="off-retry") cv_composite_force=g_bOutputHDREnabled=true;
-    if (scenario=="no-mode") {
+    if (scenario.starts_with("no-mode")) {
         g_DRM.current.mode_id.reset();
         changeMode();
         prepareResults={-EINVAL};
         step(true);
         assert(submitSeq && !requestedFB && attempts.size()==1 && g_DRM.m_VisibleFbIds.empty());
-        assert(string_view(hold)=="unsubmitted-presented");
+        if (candidate) {
+            assert(outcome==int(PaintOutcome_t::Failed) && !hasRepaint && !g_DRM.pending.mode_id);
+        } else assert(string_view(hold)=="unsubmitted-presented");
+        if (scenario=="no-mode-recover") {
+            // No fallback mode: wait for a display change, not a new game frame.
+            advance(target+T); step(false);
+            assert(outcome==-1 && !polls && !dirtied);
+            changeMode();
+            displayChanged();
+            advance(target+T); step(false);
+            assert(polls==1 && g_DRM.current.mode_id && !g_DRM.needs_modeset && !hasRepaint);
+            assert(observed.eKind==Kind::Real && observed.ulRealFrameId==1 && requestedFB==compositeId);
+            return;
+        }
         advance(target+T);
         changeMode();
         step(true);
@@ -1074,6 +1321,8 @@ static void standardTrace() {
     step(true);
     assert(submitSeq && requestedFB==compositeId && observed.eKind==Kind::Real);
     advance(target+T);
+    if (scenario=="direct-vt" || scenario=="full-vt" || scenario=="retry-vt" || scenario=="vt-pause")
+        return accessLossTrace();
     if (scenario=="direct") {
         step(true);
         assert(!submitSeq && requestedFB==id(base) && !display.m_bWasCompositing);
@@ -1132,7 +1381,7 @@ int main(int argc,char **argv) {
     hybrid=scenario=="hybrid" || scenario=="early" || scenario=="late" || scenario=="race" || scenario=="inflight"
            || scenario=="overlay" || scenario.starts_with("gen-");
     bidir=scenario.starts_with("bidir");
-    if (scenario=="direct" || scenario=="off-retry") { enabled=false; metrics=true; }
+    if (scenario=="direct" || scenario=="direct-vt" || scenario=="off-retry") { enabled=false; metrics=true; }
     g_DRM.pending.mode_id=g_DRM.current.mode_id=make_shared<BackendBlob>();
     for (unsigned i=0;i<(enabled?fg::output_ring_size_for_multiplier(g_nFramegenMultiplier):3);++i)
         g_output.outputImages.emplace_back(new CVulkanTexture(100+i));

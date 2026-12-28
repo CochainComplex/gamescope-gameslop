@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay pinned CPU decisions or compare the checkout's DRM Present against them."""
+"""Replay pinned CPU decisions or compare live bidir selection and DRM presentation."""
 from hashlib import sha256
 from itertools import zip_longest
 from pathlib import Path
@@ -21,23 +21,41 @@ CASES = ['hybrid', 'late', 'early', 'inflight', 'race', 'direct', 'ring-full',
          'gen-busy', 'gen-denied', 'gen-prepare', 'gen-defer', 'gen-vt', 'gen-no-slot', 'overlay',
          'missing-fb', 'failed-retry', 'no-mode', 'retry', 'busy', 'denied', 'inline-flip',
          'bidir', 'bidir-mixed', 'bidir-retry', 'bidir-vt', 'bidir-reject', 'reset', 'retired']
+CANDIDATE_CASES = ['off-retry', 'direct-vt', 'full-vt', 'retry-vt', 'gen-vt-recover',
+                   'bidir-vt-recover', 'no-mode-recover', 'vt-pause', 'bidir-full-vt',
+                   'bidir-reject-recover', 'bidir-full-vt-recover', 'bidir-consume-reject',
+                   'bidir-consume-vt', 'bidir-inline', 'bidir-live-reject', 'bidir-refresh-reject',
+                   'bidir-gen-reject', 'bidir-gen-vt', 'bidir-gen-hold', 'bidir-gen-endpoint',
+                   'bidir-no-event', 'bidir-start-reject']
 BUILDS = [('g++', ['-O0']), ('g++', ['-O3', '-ffast-math', '-fno-exceptions']),
           ('clang++', ['-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'])]
 COMMON = ['-std=c++20', '-UNDEBUG', '-Wall', '-Wextra', '-Werror',
           '-Wno-unused-parameter', '-Wno-missing-field-initializers']
 
 
-def present_range(lines):
-    """Delimit the live method independently of the frozen line numbers."""
-    begin = '\t\tvirtual int Present( const FrameInfo_t *pFrameInfo, bool bAsync )\n'
-    end = '\t\tvirtual void DirtyState( bool bForce, bool bForceModeset ) override\n'
-    if lines.count(begin) != 1 or lines.count(end) != 1:
-        raise ValueError('missing or ambiguous DRM Present boundary')
-    return lines.index(begin) + 1, lines.index(end)
+# Each live slice starts at the same unique declaration as its frozen
+# counterpart. Stop at the next boundary even if the body changed size.
+LIVE = {
+    'present': ('drm', '\t\tvirtual void DirtyState('),
+    'commit': ('drm', '\t};'),
+    'owner': ('vk', '\t// The newest real frame that entered'),
+    'front': ('vk', '// A generated front whose slot'),
+    'consume': ('vk', '// A flip that shows no queued entry'),
+    'flip': ('vk', 'static bool framegen_create_output_texture('),
+    'pair': ('vk', '// Reactive causal catch-all'),
+}
+
+
+def live_range(lines, begin, end):
+    if lines.count(begin) != 1:
+        raise ValueError('missing or ambiguous declaration: ' + begin)
+    start = lines.index(begin) + 1
+    stop = next(i for i in range(start, len(lines)) if lines[i].startswith(end))
+    return start, stop
 
 
 def materialize(tmp, candidate=False):
-    """Only Present varies. Keep rollback, commit, renderer and scheduler pinned."""
+    """Keep the other backend, scheduler and renderer fragments pinned."""
     blobs, manifest = {}, {}
 
     def read(rev, path):
@@ -60,14 +78,16 @@ def materialize(tmp, candidate=False):
     def fragment(m):
         valve, name, first, last = m.groups()
         rev = VALVE if valve else FORK
-        if name == 'present':
-            name = 'drm'
-            if candidate:
-                rev = 'worktree'
-        path = FILES[name]
+        path = FILES[LIVE[name][0] if name in LIVE else name]
         key, data = read(rev, path)
         lines = data.decode().splitlines(keepends=True)
-        a, b = present_range(lines) if rev == 'worktree' else (int(first), int(last))
+        a, b = int(first), int(last)
+        if candidate and name in LIVE:
+            begin = lines[a-1]
+            rev = 'worktree'
+            key, data = read(rev, path)
+            lines = data.decode().splitlines(keepends=True)
+            a, b = live_range(lines, begin, LIVE[name][1])
         if not 1 <= a <= b <= len(lines):
             raise ValueError(m.group())
         manifest[key]['ranges'].append([a, b])
@@ -76,29 +96,33 @@ def materialize(tmp, candidate=False):
 
     template = TEMPLATE.read_text()
     source = re.sub(r'^// @(Valve/)?(\w+) (\d+)-(\d+)$', fragment, template, flags=re.M)
-    if '// @' in source or template.count('// @present ') != 1:
+    if '// @' in source or any(template.count(f'// @{name} ') != 1 for name in LIVE):
         raise ValueError('missing or unexpanded source fragment')
     (tmp / 'fixture.cpp').write_text(source)
     return manifest
+
+
+def parse_trace(case, output):
+    rows = [dict(word.split('=', 1) for word in line.split()) for line in output.splitlines()]
+    if not rows or rows[-1].get('case') != case:
+        raise RuntimeError(case)
+    steps = [int(row['step']) for row in rows if 'step' in row]
+    if not steps or steps != list(range(1, int(rows[-1]['steps']) + 1)):
+        raise RuntimeError('incomplete replay: ' + case)
+    return dict(summary=rows[-1], events=rows[:-1])
 
 
 def run(tmp, compiler, flags, candidate=False):
     cmd = [compiler, *COMMON, *flags, 'fixture.cpp', '-o', 'replay']
     sp.run(cmd, check=True, cwd=tmp, timeout=100)
     results = {}
-    cases = CASES + ['off-retry'] if candidate else CASES
+    cases = CASES + CANDIDATE_CASES if candidate else CASES
     for case in cases:
         argv = ['./replay', case]
         if candidate:
             argv.append('--candidate')
         output = sp.check_output(argv, text=True, cwd=tmp, timeout=10)
-        rows = [dict(word.split('=', 1) for word in line.split()) for line in output.splitlines()]
-        if not rows or rows[-1].get('case') != case:
-            raise RuntimeError(case)
-        steps = [int(row['step']) for row in rows if 'step' in row]
-        if not steps or steps != list(range(1, int(rows[-1]['steps']) + 1)):
-            raise RuntimeError('incomplete replay: ' + case)
-        results[case] = dict(summary=rows[-1], events=rows[:-1])
+        results[case] = parse_trace(case, output)
     return results
 
 
@@ -130,8 +154,27 @@ def compare_traces(expected, actual, label):
                 raise RuntimeError(f'{label}: {name} {step}: expected/actual {delta}')
 
 
-def retry_expectations(baseline):
-    """Only the second prepare and its successful scanout may change."""
+def expect_confirmed_holds(baseline):
+    """Derive the held identity from the last successful endpoint in each frozen trace."""
+    for name in ('bidir', 'bidir-mixed', 'bidir-retry', 'bidir-vt', 'bidir-reject'):
+        owner = None
+        for event in baseline[name]['events']:
+            if event['kind'] == 'hold':
+                event.update(real=owner['real'], source=owner['source'])
+            elif event['accepted'] == '1':
+                owner = event
+    for name in ('bidir-reject', 'bidir-vt'):
+        # The renderer retains the previous FB alongside DRM's visible reference.
+        skipped, = (e for e in baseline[name]['events'] if e['accepted'] == '0')
+        skipped['visible_refs'] = '2'
+    held = baseline['bidir-reject']['events'][-1]
+    shown = held['before']
+    held.update(first=shown, selected=shown, requested=shown, visible=shown)
+    baseline['bidir-reject']['summary']['hold'] = 'none'
+
+
+def candidate_expectations(baseline):
+    """Apply the three documented corrections to the frozen fork's trace."""
     for name in ('retry', 'bidir-retry', 'failed-retry', 'missing-fb'):
         expected = baseline[name]
         event = expected['events'][-1]
@@ -139,6 +182,16 @@ def retry_expectations(baseline):
         if name in ('retry', 'bidir-retry'):
             event['requested'] = event['visible'] = event['selected']
             expected['summary']['hold'] = 'none'
+    # PaintOutcome_t: 1 defers the queued paint, 2 fails the initial modeset.
+    baseline['gen-vt']['events'][2].update(paint='1', ended='0', yielded='0')
+    delayed = baseline['bidir-vt']['events'][-1]
+    carrier = delayed['unsubmitted_seq']
+    delayed.update(paint='1', ended='0', held='0', overlay_carrier=carrier,
+                   force_carrier=carrier, force_pending='1')
+    baseline['no-mode']['events'][0]['paint'] = '2'
+    for name in ('gen-vt', 'bidir-vt', 'no-mode'):
+        baseline[name]['summary']['hold'] = 'none'
+    expect_confirmed_holds(baseline)
     return baseline
 
 
@@ -160,7 +213,7 @@ def replay(tmp, candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--candidate', action='store_true',
-                        help='compare live DRM Present with the pinned fork')
+                        help='compare live bidir selection and DRM presentation with the pinned fork')
     parser.add_argument('--qualify', action='store_true', help='exit 2 on any remaining hold')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
@@ -174,7 +227,7 @@ def main():
         hashes['materialized.cpp'] = sha256((tmp / 'fixture.cpp').read_bytes()).hexdigest()
         cases, builds = replay(tmp, args.candidate)
         if args.candidate:
-            compare_traces(retry_expectations(baseline), cases, hashes['materialized.cpp'])
+            compare_traces(candidate_expectations(baseline), cases, hashes['materialized.cpp'])
     holds = {k: v['summary']['hold'] for k, v in cases.items() if v['summary']['hold'] != 'none'}
     if cases['hybrid']['summary']['stale'] != '1':
         raise RuntimeError('no discriminating repeat counterexample')
