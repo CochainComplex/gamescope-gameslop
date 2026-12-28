@@ -9,6 +9,19 @@ what it cannot.
 Audience: developers validating a framegen change and reviewers reading the evidence.
 Related: [Documentation index](README.md) · [User guide](framegen-howto.md) · [Configuration reference](framegen-reference.md) · [Architecture](framegen-architecture.md) · [Maintenance](framegen-maintenance.md) · [Proposals](framegen-proposals/README.md)
 
+For changes to frame ownership, run the affected offline replay from the repository root.
+Both commands emit a JSON report. With `--qualify`, a detected ownership violation
+sets a failing exit status.
+
+```sh
+python3 -B tests/drm_ownership/replay.py --candidate --qualify
+python3 -B tests/wayland_ownership/replay.py --qualify
+```
+
+The replays exercise extracted compositor code with simulated backend events.
+Use the [ownership qualification goals](framegen-goals.md) to interpret the traces
+and identify the remaining runtime checks for each backend.
+
 ## Contents
 
 In file order. "Procedure" sections stay valid as the code changes. "Evidence" sections are dated results from specific games, builds and panels: read them as history, not as a contract.
