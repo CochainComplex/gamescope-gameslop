@@ -268,6 +268,22 @@ def judge(gate, base, cand):
     return d < gate.limit if gate.limit < 0 else d > gate.limit
 
 
+def repetition_problems(reps, side, where):
+    if not reps or len({r["rep"] for r in reps}) != len(reps):
+        yield f"{where}: empty or duplicate repetitions"
+    for rep in reps:
+        label = f"{where} rep {rep['rep']}"
+        if rep["render_gpu"] == "not_seen":
+            yield f"{label}: client not seen on the render device"
+        # A failed candidate is a regression. A failed baseline cannot be a reference.
+        if not rep["complete"]:
+            if side == "baseline":
+                yield f"{label}: {rep_problem(rep)}"
+        elif rep["windows"] < 2:
+            # The driver budgets at least two post-warmup windows.
+            yield f"{label}: fewer than two steady windows"
+
+
 def index_runs(session, side, problems):
     runs = {}
     if session["context"].get("debug") == "1":
@@ -278,20 +294,8 @@ def index_runs(session, side, problems):
         if index in runs:
             problems.append(f"{where}: duplicate run index")
         runs[index] = run
-        reps = run["reps"]
-        if not reps or len({r["rep"] for r in reps}) != len(reps):
-            problems.append(f"{where}: empty or duplicate repetitions")
-        for rep in reps:
-            label = f"{where} rep {rep['rep']}"
-            if rep["render_gpu"] == "not_seen":
-                problems.append(f"{label}: client not seen on the render device")
-            if not rep["complete"]:
-                if side == "baseline":
-                    problems.append(f"{label}: {rep_problem(rep)}")
-            elif rep["windows"] < 2:
-                # The driver budgets at least two post-warmup windows.
-                problems.append(f"{label}: fewer than two steady windows")
-        if any(r["complete"] for r in reps) and run["lat_of"] not in ("live", "delayed"):
+        problems.extend(repetition_problems(run["reps"], side, where))
+        if any(r["complete"] for r in run["reps"]) and run["lat_of"] not in ("live", "delayed"):
             problems.append(f"{where}: unknown latency start point")
     return runs
 
@@ -305,6 +309,16 @@ def has_measurement(run, gate, baseline):
         if baseline and gate.relative and value <= 0:
             return False
     return True
+
+
+def run_differences(index, base, cand):
+    if {r["rep"] for r in base["reps"]} != {r["rep"] for r in cand["reps"]}:
+        yield f"run {index} repetition IDs differ"
+    for key in RUN_KEYS:
+        if base[key] != cand[key]:
+            yield f"run {index} {key} differs: baseline {base[key]!r}, candidate {cand[key]!r}"
+    if base["lat_of"] and cand["lat_of"] and base["lat_of"] != cand["lat_of"]:
+        yield f"run {index} lat_of differs: baseline {base['lat_of']}, candidate {cand['lat_of']}"
 
 
 def comparison_problems(base, cand, base_runs, cand_runs):
@@ -322,14 +336,7 @@ def comparison_problems(base, cand, base_runs, cand_runs):
         side = "baseline" if index in base_runs else "candidate"
         problems.append(f"run {index}: {side} only")
     for index in common:
-        b, c = base_runs[index], cand_runs[index]
-        if {r["rep"] for r in b["reps"]} != {r["rep"] for r in c["reps"]}:
-            problems.append(f"run {index} repetition IDs differ")
-        for key in RUN_KEYS:
-            if b[key] != c[key]:
-                problems.append(f"run {index} {key} differs: baseline {b[key]!r}, candidate {c[key]!r}")
-        if b["lat_of"] and c["lat_of"] and b["lat_of"] != c["lat_of"]:
-            problems.append(f"run {index} lat_of differs: baseline {b['lat_of']}, candidate {c['lat_of']}")
+        problems.extend(run_differences(index, base_runs[index], cand_runs[index]))
     return problems
 
 
