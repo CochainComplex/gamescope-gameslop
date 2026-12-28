@@ -31,6 +31,9 @@ Extras, only when you need them:
 
 ### I want to understand or modify the code
 
+For a review or a code-health finding, start with [Engineering priorities](framegen-review.md).
+Use [Measurable goals](framegen-goals.md) to choose the first change and define what would count as a win.
+
 Read in this order:
 
 1. [Architecture](framegen-architecture.md), the "Reading order: the 30-second model" intro, then sections 0 to 2: scope, entry points and the dataflow of one real frame.
@@ -73,6 +76,8 @@ You can skip these. They explain how the design came to be and are not needed to
 | [framegen-howto.md](framegen-howto.md) | Players | User Guide: GPU setup, first run, choosing a mode, Steam and Lutris, HUD, troubleshooting, limits. |
 | [framegen-reference.md](framegen-reference.md) | Players, developers | Configuration Reference: glossary, every CLI flag, environment variable, HUD row and metrics field. A lookup page; do not read it end to end. |
 | [framegen-architecture.md](framegen-architecture.md) | Developers | How generation, scheduling, and presentation work. |
+| [framegen-review.md](framegen-review.md) | Developers, reviewers | How to triage complex functions and weigh latency, cadence, throughput and image quality across the graphics stack. |
+| [framegen-goals.md](framegen-goals.md) | Developers, reviewers | Ordered goals, binary checks, performance comparisons and release criteria for a refactor or optimization. |
 | [framegen-maintenance.md](framegen-maintenance.md) | Developers | Source map, invariants and what to validate for each kind of change. |
 | [framegen-testing.md](framegen-testing.md) | Developers | Test harnesses, A/B tooling and recorded results. |
 | [framegen-quality-roadmap.md](framegen-quality-roadmap.md) | Developers | Current Spatial baseline and five quality workstreams: cheaper reconstruction, displayed-motion training, robust matching, informative updates/priors, and bounded visibility/history. Includes experiment gates and a resumable backlog. |

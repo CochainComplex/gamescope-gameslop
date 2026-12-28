@@ -8,14 +8,16 @@ write results.json.
 
 compare: judge a candidate results.json against a baseline one. Exit 0 when no
 gated factor regresses, 1 on a regression, 2 when the sessions are not
-comparable (different context, a DEBUG session, a client not seen on its render
-device, or a run whose flags or latency start point differ).
+comparable (different context, unmatched runs or reps, missing measurements,
+a DEBUG session, a client not seen on its render device, or a run whose flags
+or latency start point differ).
 
 Standard library only, so the judge runs anywhere the driver runs.
 """
 
 import argparse
 import json
+import math
 import re
 import statistics
 import sys
@@ -57,8 +59,7 @@ class Gate(NamedTuple):
 
 
 GATES = (
-    # The game's own frame rate: generation work that slows the game on a
-    # shared GPU hides behind unchanged fill and display pacing.
+    # Fresh real presentations can slow down behind unchanged fill and pacing.
     Gate("real_s", -0.10, True),
     Gate("fill", -0.01),
     Gate("flip_ms_sd", 0.5),
@@ -84,6 +85,8 @@ def read_log(path):
                 continue
             m = WINDOW_RE.search(line)
             if m:
+                if int(m.group(1)) != len(windows) + 1:
+                    refuse(f"{path}: expected metrics window {len(windows) + 1}, got {m.group(1)}")
                 fields = {f.group("name"): float(f.group("value")) for f in FIELD_RE.finditer(" " + m.group(2))}
                 windows.append((int(m.group(1)), fields))
             elif version is None:
@@ -112,13 +115,24 @@ def _median(values):
 
 
 def summarize_rep(windows, key):
-    key95 = key.replace("_p50", "_p95")
     n = len(windows)
     if not n:
         return {"windows": 0}
 
     def total(*names):
         return sum(w.get(k, 0.0) for w in windows for k in names)
+
+    def latency(field):
+        # A generated-only window needs no real-frame latency sample.
+        source = "dreal" if field.startswith("dreal") else "real"
+        if any(w[source] > 0 and w.get(field, 0.0) <= 0 for w in windows):
+            return None
+        return _median(w[field] for w in windows if w.get(field, 0.0) > 0)
+
+    # Counts determine the rates, fill, latency population and jitter weights.
+    # A truncated window must not look like a window of zero counts.
+    if any(not {"real", "dreal", "gen", "rep"} <= w.keys() for w in windows):
+        return {"windows": n}
 
     fresh = total("real", "dreal", "gen")
     out = {
@@ -133,7 +147,7 @@ def summarize_rep(windows, key):
     pooled = [(w.get("real", 0.0) + w.get("gen", 0.0) + w.get("dreal", 0.0) + w.get("rep", 0.0),
                w["flip_ms_avg"], w["flip_ms_sd"]) for w in windows if "flip_ms_avg" in w and "flip_ms_sd" in w]
     count = sum(n_i for n_i, _, _ in pooled)
-    if count:
+    if count and len(pooled) == n:
         mean = sum(n_i * avg for n_i, avg, _ in pooled) / count
         second = sum(n_i * (sd * sd + avg * avg) for n_i, avg, sd in pooled) / count
         out["flip_ms_sd"] = max(second - mean * mean, 0.0) ** 0.5
@@ -142,8 +156,8 @@ def summarize_rep(windows, key):
         out["flip_max"] = max(w.get("flip_ms_max", 0.0) for w in windows)
 
     optional = {
-        "lat_p50": _median(w[key] for w in windows if w.get(key, 0.0) > 0),
-        "lat_p95": _median(w[key95] for w in windows if w.get(key95, 0.0) > 0),
+        "lat_p50": latency(key),
+        "lat_p95": latency(key.replace("_p50", "_p95")),
         # Without generated or delayed frames there are no deadlines and no bias.
         **{f: _median(w[f] for w in windows if f in w and w.get("gen", 0.0) + w.get("dreal", 0.0) > 0)
            for f in ("dl_hit", "bias_ms")},
@@ -254,36 +268,78 @@ def judge(gate, base, cand):
     return d < gate.limit if gate.limit < 0 else d > gate.limit
 
 
-def compare(base, cand):
+def index_runs(session, side, problems):
+    runs = {}
+    if session["context"].get("debug") == "1":
+        problems.append(f"{side} is a DEBUG run")
+    for run in session["runs"]:
+        index = run["index"]
+        where = f"{side} run {index}"
+        if index in runs:
+            problems.append(f"{where}: duplicate run index")
+        runs[index] = run
+        reps = run["reps"]
+        if not reps or len({r["rep"] for r in reps}) != len(reps):
+            problems.append(f"{where}: empty or duplicate repetitions")
+        for rep in reps:
+            label = f"{where} rep {rep['rep']}"
+            if rep["render_gpu"] == "not_seen":
+                problems.append(f"{label}: client not seen on the render device")
+            if not rep["complete"]:
+                if side == "baseline":
+                    problems.append(f"{label}: {rep_problem(rep)}")
+            elif rep["windows"] < 2:
+                # The driver budgets at least two post-warmup windows.
+                problems.append(f"{label}: fewer than two steady windows")
+        if any(r["complete"] for r in reps) and run["lat_of"] not in ("live", "delayed"):
+            problems.append(f"{where}: unknown latency start point")
+    return runs
+
+
+def has_measurement(run, gate, baseline):
+    # A median can hide a missing sample because summarize skips absent fields.
+    for sample in (run["median"], *run["reps"]):
+        value = sample.get(gate.field)
+        if value is None or not math.isfinite(value):
+            return False
+        if baseline and gate.relative and value <= 0:
+            return False
+    return True
+
+
+def comparison_problems(base, cand, base_runs, cand_runs):
     problems = []
     for key in (*CONTEXT, *OPTIONAL_CONTEXT):
         b, c = base["context"].get(key), cand["context"].get(key)
         if key in OPTIONAL_CONTEXT and (b is None or c is None):
             continue
-        if b != c:
+        if b is None or b != c:
             problems.append(f"context {key} differs: baseline {b!r}, candidate {c!r}")
-    for side, res in (("baseline", base), ("candidate", cand)):
-        if res["context"].get("debug") == "1":
-            problems.append(f"{side} is a DEBUG run")
-        for run in res["runs"]:
-            for rep in run["reps"]:
-                if rep["render_gpu"] == "not_seen":
-                    problems.append(f"{side} run {run['index']} rep {rep['rep']}: client not seen on the render device")
-    for side, res in (("baseline", base), ("candidate", cand)):
-        print(f"{side} treatment: " + " ".join(f"{k}={res['treatment'].get(k, '')!r}" for k in TREATMENT))
-
-    base_runs = {r["index"]: r for r in base["runs"]}
-    cand_runs = {r["index"]: r for r in cand["runs"]}
     common = sorted(base_runs.keys() & cand_runs.keys())
     if not common:
         problems.append("no run in common")
+    for index in sorted(base_runs.keys() ^ cand_runs.keys()):
+        side = "baseline" if index in base_runs else "candidate"
+        problems.append(f"run {index}: {side} only")
     for index in common:
         b, c = base_runs[index], cand_runs[index]
+        if {r["rep"] for r in b["reps"]} != {r["rep"] for r in c["reps"]}:
+            problems.append(f"run {index} repetition IDs differ")
         for key in RUN_KEYS:
             if b[key] != c[key]:
                 problems.append(f"run {index} {key} differs: baseline {b[key]!r}, candidate {c[key]!r}")
         if b["lat_of"] and c["lat_of"] and b["lat_of"] != c["lat_of"]:
             problems.append(f"run {index} lat_of differs: baseline {b['lat_of']}, candidate {c['lat_of']}")
+    return problems
+
+
+def compare(base, cand):
+    for side, res in (("baseline", base), ("candidate", cand)):
+        print(f"{side} treatment: " + " ".join(f"{k}={res['treatment'].get(k, '')!r}" for k in TREATMENT))
+    problems = []
+    base_runs = index_runs(base, "baseline", problems)
+    cand_runs = index_runs(cand, "candidate", problems)
+    problems.extend(comparison_problems(base, cand, base_runs, cand_runs))
     if problems:
         for p in problems:
             print(f"NOT COMPARABLE: {p}")
@@ -292,18 +348,17 @@ def compare(base, cand):
     gates = {g.field: g for g in GATES}
     regressions = 0
     missing = []
-    for index in common:
+    for index in sorted(base_runs):
         b, c = base_runs[index], cand_runs[index]
         print(f"run {index} {c['name']} (latency of {c['lat_of'] or b['lat_of'] or '-'} reals)")
-        if all(r["complete"] for r in b["reps"]):
-            for rep in c["reps"]:
-                if not rep["complete"]:
-                    print(f"  rep {rep['rep']}: REGRESS: {rep_problem(rep)}")
-                    regressions += 1
+        for rep in c["reps"]:
+            if not rep["complete"]:
+                print(f"  rep {rep['rep']}: REGRESS: {rep_problem(rep)}")
+                regressions += 1
         for field in (*(g.field for g in GATES), *REPORTED):
             bv, cv = b["median"].get(field), c["median"].get(field)
-            if bv is not None and cv is None and field in gates:
-                # The baseline measured it: an absent candidate value is no evidence.
+            if field in gates and not (has_measurement(b, gates[field], baseline=True)
+                                       and has_measurement(c, gates[field], baseline=False)):
                 status = "MISSING"
                 missing.append(f"run {index} {field}")
             elif bv is None or cv is None:
@@ -316,15 +371,12 @@ def compare(base, cand):
             else:
                 status = "ok"
             print(f"  {field:<15} {_fmt(bv, '.6g'):>10} -> {_fmt(cv, '.6g'):<10} ({status})")
-    for index in sorted(base_runs.keys() ^ cand_runs.keys()):
-        side = "baseline" if index in base_runs else "candidate"
-        print(f"run {index}: not compared ({side} only)")
 
     if regressions:
         print(f"FAIL: {regressions} regression(s)")
         return 1
     if missing:
-        print(f"NOT COMPARABLE: the candidate lacks {', '.join(missing)}")
+        print(f"NOT COMPARABLE: missing or invalid measurements for {', '.join(missing)}")
         return 2
     print("PASS")
     return 0

@@ -229,7 +229,7 @@ Showcase (details, settings and gates in
 ```bash
 scripts/framegen-showcase.sh --list                    # the run table and settings
 REPS=1 scripts/framegen-showcase.sh --baseline base.json 1 3   # fast first run: off and motion x2, one rep
-scripts/framegen-showcase.sh --baseline base.json      # save a baseline: all 10 runs x 3 reps, about 30 minutes
+scripts/framegen-showcase.sh --baseline base.json      # save a baseline: all 11 runs x 3 reps, about 30 minutes
 scripts/framegen-showcase.sh --compare base.json       # judge a candidate: exit 0 pass, 1 regression, 2 not comparable
 ```
 
@@ -964,13 +964,12 @@ mode: run `set -m` before the loop and replace the `kill` line with
 
 ## End-to-end showcase and baseline compare
 
-`scripts/framegen-showcase.sh` runs a fixed table of ten framegen
+`scripts/framegen-showcase.sh` runs a fixed table of eleven framegen
 configurations (framegen off, predictive, bidir, each pipeline, base layer)
 against one client, with the HUD and `GAMESCOPE_FRAMEGEN_METRICS=1` on, and judges a
-candidate against a saved baseline. It is the per-change gate: a change passes
-when no factor regresses on any combination it touches, and an output change
-stays opt-in until such a compare shows a win on its factor with no regression
-on any other.
+candidate against a saved baseline. This screens matching runs for regressions.
+Use the [measurable goals](framegen-goals.md) to check coverage of the planned
+configurations, tail behavior and actual improvement before promoting a change.
 
 ```text
 framegen-showcase.sh [--list] [--baseline FILE] [--compare FILE] [--logs DIR] [RUN...]
@@ -1000,6 +999,7 @@ Run table (`--list` prints it with the effective settings):
 | 8 | learned x2 + net | `--framegen-pipeline learned` with `GAMESCOPE_FRAMEGEN_NET_ONLINE=1 GAMESCOPE_FRAMEGEN_NET_EVERY=2` |
 | 9 | guided x2 | `--framegen-pipeline guided` |
 | 10 | base layer | checked pipeline with `GAMESCOPE_FRAMEGEN_BASE=1` |
+| 11 | spatial x2 + net | `--framegen-pipeline spatial` with `GAMESCOPE_FRAMEGEN_NET_ONLINE=1` |
 
 The examples below select runs by these indices. The authoritative table is
 the `RUNS` array in `scripts/framegen-showcase.sh`.
@@ -1103,18 +1103,31 @@ Aggregation:
 - `dl_hit` and `bias_ms` are medians over windows that generated or delayed a
   frame; framegen off shows `-`. `reprime`, `ring_ovf` and `q_samples` are
   summed. Each `q_*` is the median over windows with `q_samples` > 0.
-- The run's value is the median over its reps that produced a steady window.
+- The table shows the median over reps with a value. Compare checks each rep
+  for required measurements before accepting that median.
 
 A rep is complete when `exit=124` (the run lasted its full length) and it has a
-steady window. A missing field is shown as `-` (table) or `n/a` (compare): older
-binaries do not print `q_*` or `ring_ovf`. A gated field the baseline measured
-but the candidate lacks makes the sessions not comparable.
+steady window. Comparison needs at least two steady windows per complete rep,
+the minimum budgeted by the driver. Metrics windows in each log must be
+consecutive from 1. Use the same nonempty selection of runs and repetition IDs
+on both sides. Each ID must occur once within its group. A focused comparison
+needs a matching focused baseline. Keep the planned list separately to catch
+rows missing from both sessions.
 
-Compare gates, per run present in both sessions:
+The five gated measurements must be finite in both medians and every rep.
+Baseline `real_s` must be positive for the relative comparison. When summarizing,
+each steady window needs all four frame counts and both flip mean and SD for a
+full comparison. A window containing the selected kind of real frame needs
+positive p50 and p95 latency samples for that kind. A generated-only window
+needs neither. Re-summarize old logs to check window completeness because old
+JSON summaries cannot recover missing fields inside a rep. Optional diagnostics
+can still show `-` in the table or `n/a` in the comparison.
+
+Compare gates per matched run:
 
 | Factor | Regression when the candidate |
 |---|---|
-| `real_s` | falls by more than 10% of the baseline (the game itself got slower) |
+| `real_s` | falls by more than 10% of the baseline (fewer fresh real presentations per second) |
 | `fill` | falls by more than 0.01 |
 | `flip_ms_sd` (pooled) | rises by more than 0.5 ms |
 | `lat_p50` | rises by more than 1 ms |
@@ -1129,9 +1142,11 @@ sessions are not comparable: a context key differs (`backend`, `size`, `hz`,
 `render`, `present`, `client`, `seconds`, `warmup`, `debug`, and `host_display`
 when both sides recorded it, since a nested run paces against its host's
 refresh), either side is a DEBUG session, a client was not seen on its render
-device, the sessions have no run in common, a run's flags, run environment or
-latency start point differ, or the candidate lacks a gated field the baseline
-measured (a regression found elsewhere still exits 1). The treatment (`bin`,
+device, the baseline is incomplete, the run or repetition sets differ, or a
+run's flags, run environment or latency start point differ. Missing or invalid
+gated measurements also exit 2 unless a regression was found in the matched
+comparison, including an incomplete candidate rep. An `unverified` device can
+still be screened but cannot establish a route-specific result. The treatment (`bin`,
 gamescope `version`, `EXTRA_ENV`) is printed for both sides and never compared: it is
 what is under test, so an opt-in knob can be judged with one binary. One
 session holds one treatment; summarising logs of mixed binaries is refused.
@@ -1205,7 +1220,7 @@ for content in gm game; do
 done
 ```
 
-The full table takes about 10 runs × 3 reps × 57 s, roughly 30 minutes per
+The full table takes about 11 runs × 3 reps × 57 s, roughly 30 minutes per
 combination; select runs by index for a focused check.
 
 Limits:

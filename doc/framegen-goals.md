@@ -1,0 +1,265 @@
+# Measurable goals for frame generation
+
+**Give the player smoother, sharper motion while preserving control response.**
+The unit of success is a game running through the whole display path. A faster
+warp can still lose if it delays a real frame, drives the ladder down or makes
+a moving edge unstable.
+
+Use this order to decide **what to work on next**. Correctness is always a
+veto. The other goals remain checks on every change that could affect them.
+The targets below are engineering proposals except where an existing contract
+or automated threshold is identified. They do not change runtime policy.
+
+| Priority | First deliverable | What it unlocks |
+|---|---|---|
+| 0. Trust the comparison | A known build and a complete, matched set of observations | Distinguish a real regression from missing evidence |
+| 1. Protect frames and their owners | Replay identity, ordering, rejection and retirement through failures | Change policy or ownership without guessing |
+| 2. Establish binary cost | Compare the optimized callers, shaders, interfaces and enabled paths | Isolate a necessary refactor from an optimization |
+| 3. Bound real-frame delay | Locate the first late stage and measure client backpressure | Choose between client, compositor, GPU or display work |
+| 4. Stabilize pacing | Explain lost opportunities, bursts and recovery under load | Budget the time actually available to generate |
+| 5. Increase useful throughput | Show more useful output or lower resource cost at equal service | Spend demonstrated headroom on image quality |
+| 6. Improve moving images | Verify numerical parity, held-out sequences and player preference | Decide which algorithm deserves wider use |
+| 7. Qualify and migrate | Pass affected configurations and retire the previous implementation | Ship or roll back one coherent change |
+
+**First controlled workload.** Start with a repeatable scene, fixed output
+rate H and a verified source rate H/2. Use OFF and causal Checked x2. With
+adequate headroom, target one fresh real and one useful generated presentation
+per source period in steady play. At 60 Hz over 25 aligned seconds that means
+750 real and 750 generated, with no repeats or slow drops. Count actual source
+events and account for partial periods at the boundaries. OFF should preserve
+the same source progress without generating. At other rates scale by measured
+time and count. This is a controlled test case, never a quota for real games.
+
+Then vary one constraint at a time. Sweep the source through saturation,
+inject a stall and restore the original rate. Repeat the affected cases with
+the target algorithm and topology. If the real stream slows first, investigate
+backpressure before optimizing a shader. If timely work misses selection,
+establish why before changing its cost or starting it earlier.
+
+## 0. Trust the comparison
+
+Declare the affected configurations **before** collecting a candidate. One row
+means one workload and scene, source cap and present policy, output size and
+refresh regime, backend, device route, driver, queue topology, algorithm and
+profile state. Compare within rows. Record the actual game GPU, the GPU doing
+composition and generation, and the display owner. Requested selectors alone
+cannot establish which route ran.
+
+- **Target 100% of planned rows and repetitions.** Record revision, local
+  patches and untracked inputs, submodules, build options, artifact hashes,
+  launch command, effective pipeline and rung, cache state, power conditions
+  and observer settings. Keep raw logs, exit status, validation and cleanup
+  outcome. Missing required evidence means **inconclusive**. A confirmed
+  correctness violation still blocks the change.
+- Start with identical release builds and repeated A/A runs to measure noise.
+  Then alternate matched A/B and B/A pairs. Use at least three repetitions per
+  arm and two complete post-warmup windows per repetition as an initial screen.
+  Keep cold start, steady play and transitions separate. Keep bad runs and
+  explain exclusions. Run validation and tracing separately from timing.
+  [Showcase procedure](framegen-testing.md#end-to-end-showcase-and-baseline-compare)
+  documents the shorter diagnostic runs and comparison limits.
+- Before A/B, write down the primary metric, smallest useful improvement and
+  maximum tolerable loss for each guard metric in its own units. Aim for zero
+  loss. Choose limits from the player's budget and measurement resolution.
+  If baseline noise exceeds that budget, improve the experiment. Never widen
+  a margin to admit an observed result.
+- For a quantitative claim, report paired run differences, counts, worst run
+  and an uncertainty interval with the method stated. For example, resample
+  independent pairs for a 95% interval, keeping whole sessions together.
+  Three runs alone are weak tail evidence. Express a loss as positive. Its
+  upper bound must fit the declared margin in **every affected row**. A speed
+  claim also needs the lower bound on the primary gain to clear the useful
+  threshold. Overlap with a limit means collect more evidence or defer.
+
+**Existing automated screen.** The showcase rejects a relative fall in
+`real_s` over 10%, an absolute fall in `fill` over 0.01, or increases over
+0.5 ms in `flip_ms_sd`, 1 ms in `lat_p50` or 2 ms in `lat_p95`. These are
+outer limits for matching rows. A 9% loss of fresh real presentations can
+pass this screen and still disqualify an optimization. Check the planned list
+separately because two sessions can omit the same row.
+
+## 1. Protect frames and their owners
+
+**Target zero** stale identities selected, causal real frames held for generation,
+invented client events, out-of-order bidir endpoints, unsafe buffer reuse,
+unretired reset work, hangs, leaks or new validation errors. The current limit
+is one generation batch in flight. Normal presentation adds zero waits for it.
+
+Replay the same arrivals and completion observations before, at and after
+deadlines. Include empty history, overload, late work, a real frame racing a
+generated commit, focus loss, reset, failed import, shutdown and restart.
+Compare actions **and next state** after each step. Test the fallback when a
+capability is missing. Trace submission, completion, selection, backend feedback
+and final release individually. A successful import or KMS test commit proves
+neither completion nor safe reuse.
+
+Start with `framegen`, `framegen_deadline`, the admission and device fixtures
+and `vulkan_sync2`. For GPU changes follow the
+[runtime contracts](framegen-maintenance.md#non-negotiable-runtime-contracts)
+and [validation by change class](framegen-maintenance.md#validation-by-change-class).
+CPU fixtures cannot exercise a driver or prove external-buffer lifetime.
+
+## 2. Establish binary cost before restructuring
+
+**Target zero unintended ABI or behavior changes and zero added hot-path cost
+for structural edits.** Compare A and B on each supported target under test
+with the same compiler, ISA, optimization, LTO, fast-math and feature settings.
+Record toolchain versions and enabled backends. Repeat affected checks on a
+second compiler or architecture where available. Never compare instruction
+counts across different ISAs as a speed ranking.
+
+| Check | Evidence to keep for both builds |
+|---|---|
+| Identity and compatibility | Hash the executable, WSI layer, reaper, shader inputs and profiles actually used. Check machine type, dynamic dependencies, exported symbols, shared layouts, offsets and alignment. |
+| CPU work | Inspect optimized linked callers including inlined code. Compare hot branches, calls, loads, spills, stack and text bytes. Count added allocations, copies, clock reads, atomics, waits, syscalls and wakeups per event or frame. |
+| GPU work | Check emitted SPIR-V, descriptors, formats, push constants and dispatch counts. Verify actual pass time, traffic and overlap separately. |
+
+Run `meson test -C build shader_modules ycbcr_samplers` against the tree under
+test. The first uses `spirv-val` on each compute module in the build list with
+the renderer's Vulkan 1.2 baseline and scalar block layout enabled. A missing
+validator yields a skip and leaves that check open. The second inspects
+converted sampler access in the compositor shaders it covers. Neither check
+establishes driver execution time or CPU/shader layout agreement.
+
+For Linux builds, `sha256sum`, `readelf -h -d -Ws`, `size` and `objdump -drC`
+or LLVM equivalents provide the first comparison. Inspect the final executable
+when the helper disappears into a caller. A changed build ID or smaller text
+section alone says nothing about frame time. Unexplained new hot work blocks
+a cost-neutral refactor. If extra work buys a benefit, assess it as a separate
+behavior or algorithm change.
+
+## 3. Bound real-frame delay
+
+**Target zero extra intentional causal buffering, zero new recurring one-slot
+delays, and no increase beyond the agreed margins in client waits or real-frame
+p50 and p95.** Compare the old and new implementations in the same mode. Also
+measure OFF, OFF with composition forced, and ON on the same build to separate
+composition overhead from generation overhead where supported.
+
+1. Measure client production rate, present wait duration, outstanding images
+   and queue residence with the same DXVK or VKD3D-Proton settings. Earlier
+   compositor admission can simply move a wait into the game.
+2. For live reals use `src_flip_ms_*`. Split at the first present attempt with
+   `src_rec_ms_*` and `rec_flip_ms_*`. Never add stage percentiles. For bidir
+   use `dreal_flip_ms_*` from record and report the target `bidir_delay_ms`
+   separately. On native KMS track `real_wait` per thousand fresh reals and
+   target zero real arrivals blocked by an early generated commit. Compare
+   the modes directly only with a common clock and origin.
+3. Keep time to first client content, worst startup wait and steady tails
+   separate. A single 99 ms wait cannot establish a 99 ms baseline. Require
+   independently synchronized input and display observations for input-to-photon
+   claims. See [measurement boundaries](framegen-testing.md#measuring-it).
+
+**First investigation after qualification.** For a missed opportunity, correlate
+the due slot with real arrival, submission, first observed completion, selection
+and feedback by frame identity. Record the last incomplete observation too.
+Completion between polls is an interval. If it straddles the deadline, mark
+the cause unknown. Separate work skipped at admission from work submitted late,
+GPU backlog, late observation and a late backend flip. A summary with no such
+observations cannot justify changing a wait, margin or wakeup.
+
+## 4. Stabilize pacing and recovery
+
+At fixed refresh use the measured period `T = 1000 / Hz` in ms. A slot costs
+16.67 ms at 60 Hz, 8.33 at 120 Hz and 4.17 at 240 Hz. Report ms and fractions
+of T. Under VRR compare against each eligible planned target and actual
+feedback. Variable spacing can be intentional.
+
+| Population | Measurement and target |
+|---|---|
+| Steady workload with enough source frames and proven GPU headroom | Aim for zero avoidable repeats, late generated frames, overflow and slow drops. Compare interval SD, p95, max, longest consecutive misses and signed phase drift. Smooth intervals can all be one slot late. |
+| Planned generated and delayed-real presents | Maximize `dl_hit` toward 1 and minimize absolute `dl_ms_p95` and worst error. Keep signed mean error too. Report eligible and presented counts, `gen_late`, `slow`, `disc` and `dreal_drop` alongside them. No planned presents means no hit-rate claim. |
+| Startup, source stalls, cuts, refresh and focus changes | Measure time and opportunities to first fresh real, then to sustained target cadence. Define the required consecutive good slots before testing. Compare worst recovery, `reprime`, `ring_ovf`, resets and ladder oscillation. Require bounded recovery and no new persistent stalls. |
+
+Use the [counter definitions](framegen-reference.md#frame-counts).
+For valid targeted feedback a hit means the absolute error against the final
+biased target is at most half the display interval. `gen_late` counts only
+generated frames strictly more than half an interval late. Keep the denominator
+of valid deadline observations when available. Never infer exact misses by
+multiplying a rounded hit ratio by all presentations.
+`rep` includes startup and no-paint opportunities. Count actual repeated display
+content separately when observable. A discarded stale prediction can be correct.
+Preserve outliers. The showcase reports medians of five-second window percentiles
+and then medians across repetitions. For a session p99 or p99.9, use raw events
+or compatible merged histograms with counts. Report the observations in the
+tail and clipping. Real latency uses 1 ms buckets up to 256 ms. Flip intervals
+and absolute deadline error use 0.25 ms buckets up to 64 and 16 ms respectively.
+At full scale only a bound is available.
+
+As a sampling check, 1,000 intervals leave roughly one observation above p99.9.
+For a planned 100 observations in that tail collect at least 100,000 intervals
+per population. Correlated stalls still require independent runs. With less
+evidence, report the worst observed gaps and event counts without claiming a
+stable p99.9.
+
+## 5. Increase useful throughput within the budget
+
+**Target no loss in client progress, fresh real rate or fill.** Improve one
+declared outcome at fixed quality and cadence, such as more fresh presentations
+per second under load or fewer joules per fresh presentation at the same cap.
+Use steady counts over the same elapsed seconds S.
+
+- Track client frames/s independently. `real_s = (real + dreal) / S` is the
+  fresh real presentation rate. Report `gen / S` separately. With
+  `F = real + dreal + gen`, `shown_s = F / S` and `fill = F / (F + rep)`.
+  Zero opportunities leave fill undefined. A multiplier does not guarantee
+  that many useful generated frames. Check [effective capacity](framegen-reference.md#multipliers).
+- Measure CPU time per event and per fresh frame, blocked time, queue depth,
+  wakeups/s, allocations/frame, peak and steady memory, and idle CPU and power.
+  Compare the game and compositor separately and together. Repeated reset cycles
+  should leave zero growing resource counts after retirement.
+- On each GPU, measure submission rate, per-pass and batch time, queue delay,
+  overlap and time left before the target. Track `copy_bytes / S`, bytes per
+  fresh real and copy duration on split routes. Zero timestamp samples mean
+  unknown cost. Use calibrated clocks with uncertainty for cross-domain spans.
+  Avoid double-counting concurrent work or shared power rails.
+
+## 6. Improve moving images
+
+**Target zero new corruption, HDR clipping, alpha errors, static shimmer or
+stale history.** For an algorithm change predeclare a useful gain in the target
+scene class. Protect the worst class and recheck delay, cadence and throughput
+at the effective rung. A cheaper fallback can hide a cost increase.
+
+1. Verify [field parity](framegen-testing.md#field-gate) before trusting offline
+   rankings. The existing checked/8 gate requires at least 99.9% matching vectors,
+   confidence MAE at most 0.01 per field and finite outputs. The documented
+   99.6469% result on one broad corpus leaves that model unqualified there.
+2. Use held-out sequences. Report error, lost and false edges, flicker, ghost
+   trails and generated-to-real correction by scene and phase. Include text,
+   particles, cuts, disocclusion and fast turns. Test colour, HDR and overlays
+   separately. Start learning arms from identical profile snapshots and separate
+   frozen inference from training. Measure skip reasons and rejected updates.
+3. Run [blind A/B including OFF](framegen-testing.md#blind-ab-protocol) and
+   confirm in games. Record ties, preferences, control feel and visible defects
+   separately. A player-visible regression blocks promotion even with better
+   offline scores. See the [quality experiments](framegen-quality-roadmap.md).
+
+## 7. Qualify and migrate
+
+**Require every affected supported configuration to pass.** Include OFF and
+the cheapest fallback, shared and dedicated queues, single GPU and supported
+split routes including iGPU and second dGPU, same and mixed vendors. Exercise
+relevant fixed and VRR modes, low and high source rates, SDR and HDR, nested and
+native presentation. Use supported combinations only. Nested feedback cannot
+qualify native DRM. Record unsupported paths separately from untested ones.
+
+For a large change, freeze a replay and baseline first. For example, separate
+a deterministic admission decision from queue mutation only after capturing
+the old decision inputs, emitted actions and next state. Run both versions
+offline against the same transitions. Move all callers to one owner, remove
+the old path and verify reset, failure and shutdown. Keep the mechanical move
+independently reversible. Optimize only after equivalence and binary cost are
+established. Reapply the full affected matrix and retain the known-good build,
+settings and profile backup for rollback.
+
+Record one decision per change using the [review perspectives](framegen-review.md).
+
+```text
+Change and suspected cause | affected rows and control | rollback
+Source + artifact IDs | actual route and mode | workload and phase
+Metric + unit + population | A/A noise | allowed loss | useful gain
+A and B samples | paired change + interval | worst row | missing evidence
+Correctness | binary cost | response | pacing | throughput | quality
+Decision and reason | next blocking measurement
+```

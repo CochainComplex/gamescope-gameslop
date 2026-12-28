@@ -135,8 +135,13 @@ test('steamcompmgr_paint', find_program('python3'),
 test('cgroup_ownership', find_program('python3'),
 	args: files('test_cgroup_ownership.py'), timeout: 90)
 
+shader_header_dir = meson.project_build_root() / 'src' / 'gamescope.p'
+test('shader_modules', find_program('python3'),
+	args: [files('test_shader_modules.py'), shader_header_dir] + shader_src,
+	depends: [gamescope_exe], timeout: 30)
+
 test('ycbcr_samplers', find_program('python3'),
-	args: [files('test_ycbcr_samplers.py'), meson.project_build_root() / 'src' / 'gamescope.p'],
+	args: [files('test_ycbcr_samplers.py'), shader_header_dir],
 	depends: [gamescope_exe], timeout: 30)
 
 test('backend_exports', find_program('python3'),
@@ -165,6 +170,8 @@ test('env_gamescope_local', find_program('python3'),
 
 test('framegen_cli', find_program('python3'),
 	args: files('test_framegen_cli.py'), timeout: 30)
+test('framegen_showcase_report', find_program('python3'),
+	args: files('test_framegen_showcase_report.py'), timeout: 30)
 
 test('wayland_fullscreen', find_program('python3'),
 	args: files('test_wayland_fullscreen.py'), timeout: 90)
