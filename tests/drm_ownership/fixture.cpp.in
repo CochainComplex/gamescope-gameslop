@@ -1,0 +1,1137 @@
+// CPU-only replay of Git slices. The runner replaces each source marker verbatim.
+// Production branch decisions use explicit device, clock and KMS observations.
+#include "deadline.hpp"
+#include "rc.h"
+#include <cassert>
+#include <cerrno>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+namespace fg = gamescope::framegen;
+namespace gamescope {
+// @backend 155-188
+struct BackendBlob {};
+struct FbLifetime {
+    static inline int live=0;
+    FbLifetime() { ++live; }
+    ~FbLifetime() { --live; }
+};
+struct CDRMFb : IRcObject {
+    FbLifetime lifetime;
+    uint32_t m_uFbId;
+    bool available = true;
+    explicit CDRMFb(uint32_t id);
+    ~CDRMFb();
+    CDRMFb *EnsureImported() { return available ? this : nullptr; }
+    uint32_t GetFbId() const { return m_uFbId; }
+};
+using IBackendFb = CDRMFb;
+struct CDRMAtomicProperty { void OnCommit() {} void Rollback() {} };
+struct CDRMCRTC {
+    std::array<std::optional<CDRMAtomicProperty>, 0> dummy;
+    auto &GetProperties() { return dummy; }
+    unsigned GetObjectId() const { return 17; }
+};
+using CDRMPlane = CDRMCRTC;
+struct CDRMConnector : CDRMCRTC {
+    BackendPresentFeedback feedback;
+    auto &PresentationFeedback() { return feedback; }
+    const char *GetName() { return "test"; }
+    bool IsVRRActive();
+};
+struct VBlankScheduleTime { uint64_t ulTargetVBlank, ulScheduledWakeupPoint; };
+}
+using namespace gamescope;
+using Kind = FramegenPresentKind_t;
+using Tag = FramegenPresentTag_t;
+using fg::PaintOutcome_t;
+using std::make_shared;
+using std::vector;
+using std::string_view;
+
+static string_view scenario;
+static const char *hold = "none";
+static bool stale = false;
+static uint64_t nowNs = 2'000'000'000;
+static constexpr uint64_t T = 10'000'000;
+static uint64_t target = nowNs + 1'000'000;
+static uint64_t get_time_in_nanos() { return nowNs; }
+static uint64_t framegen_next_vblank_ns() { return target; }
+static uint64_t framegen_display_interval_ns() { return T; }
+struct { VBlankScheduleTime schedule; uint64_t ulWakeupTime; } g_SteamCompMgrVBlankTime;
+struct Timer {
+    bool composing = false;
+    void UpdateWasCompositing(bool b) { composing = b; }
+    bool WasCompositing() { return composing; }
+    VBlankScheduleTime CalcNextWakeupTime(bool) { return {target,target-2'000'000}; }
+    void MarkVBlank(uint64_t t, bool real) { assert(real && t > 0); }
+    void UpdateLastDrawTime(uint64_t) {}
+    void DisarmTimer() {}
+} timer, g_FramegenCommitTimer;
+Timer &GetVBlankTimer() { return timer; }
+struct Log {
+    template<class... A> void debugf(A...) {}
+    template<class... A> void infof(A...) {}
+    template<class... A> void errorf(A...) {}
+    template<class... A> void errorf_errno(A...) {}
+} drm_log, vk_log, xwm_log;
+bool FramegenDebugShouldLog(uint64_t &) { return false; }
+void gpuvis_trace_printf(const char *, uint64_t) {}
+void mangoapp_output_update(uint64_t) {}
+static int nudges;
+void nudge_steamcompmgr() { ++nudges; }
+
+static bool enabled=true, hybrid=true, bidir=false, metrics=false;
+static bool inlineFlip=false, badCrtc=false, failedImport=false, blockRing=false;
+static int reject=0, polls=0, dirtied=0, rollbacks=0, repeats=0, tooSlow=0;
+static uint64_t newestSequence=100, generation=700, completed=700, mainDone=0;
+static vector<uint64_t> notes, waits, queries, resetWaits;
+static vector<unsigned> removed, attempts, commits;
+static std::deque<int> prepareResults;
+static unsigned compositeId=0;
+static unsigned countWaits=0, commitAccepted=0, flips=0, tick=0;
+static Tag observed;
+static bool rec=false;
+static uint64_t submitSeq=0;
+static unsigned requestedFB=0;
+static unsigned selectedAtPrepare=0;
+static std::map<unsigned, uint64_t> imageSeq;
+using Pins = vector<Rc<IBackendFb>>;
+unsigned id(const Pins &v) { assert(v.size() <= 1); return v.empty()? 0 : v.front()->GetFbId(); }
+struct Pending {
+    unsigned value=0;
+    unsigned operator++() { return ++value; }
+    unsigned operator--(int) { assert(value); return value--; }
+    operator unsigned() const { return value; }
+    void notify_all() {}
+    void wait(unsigned expected);
+};
+static CDRMConnector connector;
+static CDRMCRTC crtc;
+struct drm_t {
+    struct drm_state_t { std::shared_ptr<BackendBlob> mode_id; } current,pending;
+    int fd = 9;
+    unsigned flags=0;
+    bool bUseLiftoff=true;
+    std::atomic<bool> needs_modeset{false};
+    int *req = nullptr;
+    CDRMConnector *pConnector=&connector;
+    CDRMCRTC *pCRTC=&crtc;
+    std::map<int, CDRMConnector> connectors;
+    vector<std::unique_ptr<CDRMCRTC>> crtcs, planes;
+    Pins m_FbIdsInRequest, m_QueuedFbIds, m_VisibleFbIds;
+    std::mutex m_QueuedFbIdsMutex, m_mutVisibleFbIds;
+    Pending uPendingFlipCount;
+    std::shared_ptr<int> sdr_static_metadata;
+    int lo_layers[1]{};
+} g_DRM;
+bool CDRMConnector::IsVRRActive() { return hybrid; }
+int drmModeRmFB(int fd, uint32_t fb) {
+    assert(fd == 9 && fb != 0);
+    removed.push_back(fb);
+    return 0;
+}
+namespace gamescope {
+// @drm 2890-2907
+}
+static std::array<bool,1000> alive{};
+struct CVulkanTexture : RcObject {
+    OwningRc<IBackendFb> m_pBackendFb;
+    explicit CVulkanTexture(unsigned n) : m_pBackendFb(new CDRMFb(n)) {
+        assert(!alive.at(n)); alive[n]=true;
+    }
+    ~CVulkanTexture() override { alive.at(GetBackendFb()->GetFbId())=false; }
+    IBackendFb *GetBackendFb() const { return m_pBackendFb.get(); }
+    uint32_t IncRef();
+    uint32_t DecRef();
+    bool IsInUse();
+};
+// @vk 4455-4483
+using Tex = Rc<CVulkanTexture>;
+Tex base;
+static Tex texture(unsigned fb) { return new CVulkanTexture(fb); }
+unsigned id(const Tex &t) { return t ? t->GetBackendFb()->GetFbId() : 0; }
+enum class GamescopeUpscaleFilter { NEAREST, PIXEL, LINEAR };
+enum { g_zposBase=0, g_zposOverlay=1, g_zposCursor=2, ALPHA_BLENDING_MODE_NONE=0,
+       EOTF_PQ=1, EOTF_Count=2, GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB=0,
+       GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ=1 };
+struct FrameInfo_t {
+    struct Layer_t {
+        struct { float x=1,y=1; } scale;
+        int zpos=0, colorspace=0, eAlphaBlendingMode=0;
+        float opacity=1;
+        Tex tex;
+        bool applyColorMgmt=false;
+        GamescopeUpscaleFilter filter=GamescopeUpscaleFilter::LINEAR;
+        void *ctm=nullptr;
+        uint64_t ulCommitID=0, acquireReadyTimeNs=0;
+    };
+    struct {
+        std::array<Layer_t,4> v{};
+        int n=0;
+        int count() const { return n; }
+        Layer_t *push() { return &v.at(n++); }
+        Layer_t &get(int i) { return v.at(i); }
+        const Layer_t &get(int i) const { return v.at(i); }
+        void pop() { --n; }
+    } layers;
+    bool useFSRLayer0=false, useNISLayer0=false, useSGSRLayer0=false, blurLayer0=false;
+    bool bFadingOut=false, allowVRR=false, applyOutputColorMgmt=false;
+    int outputEncodingEOTF=0;
+    void *shaperLut[2]{}, *lut3D[2]{};
+};
+struct Backend {
+    CDRMConnector *GetCurrentConnector() { return &connector; }
+    bool IsPaused() { return false; }
+    void PollState() { ++polls; }
+    void DirtyState(bool force,bool modeset) { assert(force && !modeset); ++dirtied; }
+} backend;
+Backend *GetBackend() { return &backend; }
+struct {
+    vector<OwningRc<CVulkanTexture>> outputImages, outputImagesPartialOverlay;
+    vector<OwningRc<CVulkanTexture>> framegenOutputImages, framegenPresentImages, framegenCursorHistoryImages;
+    uint32_t nOutImage=0,nLastOutImage=0;
+} g_output;
+struct {
+    bool hasFramegenQueue() { return true; }
+    bool hasCompletedFramegen(uint64_t seq) { queries.push_back(seq); return seq<=completed; }
+    bool hasCompleted(uint64_t seq) { return seq<=mainDone; }
+    void waitFramegen(uint64_t seq) {
+        assert(seq==generation && alive[900]);
+        resetWaits.push_back(seq); completed=seq;
+    }
+    void wait(uint64_t seq) {
+        assert(seq==gatedBase && alive[900]);
+        resetWaits.push_back(seq); mainDone=seq;
+    }
+    void wait(uint64_t seq,bool reset) { assert(reset && seq==submitSeq); waits.push_back(seq); mainDone=seq; }
+    uint64_t submit(int) { return submitSeq=++newestSequence; }
+    uint64_t framegenRungCostNs(unsigned,unsigned) { return 0; }
+    unsigned framegenRungSampleCount(unsigned,unsigned) { return 0; }
+    void framegenResetRungCosts() {}
+    void framegenGarbageCollect() {
+        assert(completed>=generation && mainDone>=gatedBase);
+        assert(alive.at(900));
+    }
+    uint64_t gatedBase=0;
+} g_device;
+constexpr auto g_eFramegenMode = GamescopeFramegenMode::Motion;
+constexpr auto g_eFramegenPipeline = GamescopeFramegenPipeline::Checked;
+constexpr int g_nFramegenMultiplier=2;
+constexpr float g_flFramegenStrength=.5f;
+bool vulkan_framegen_is_enabled() { return enabled; }
+bool framegen_metrics_enabled() { return metrics; }
+bool framegen_vrr_hybrid_configured() { return hybrid; }
+bool framegen_bidir_enabled() { return bidir; }
+bool framegen_owns_output_ring() { return true; }
+void framegen_metrics_note_source_ready(uint64_t,uint64_t) {}
+bool g_bVulkanOutputFailed=false;
+// @vk 7193-7229
+// @vk 7286-7306
+// @vk 7969-8103
+struct FramegenHistory_t {
+// @vk 8359-8392
+    vector<PendingGenerated_t> pending;
+// @vk 8337-8351
+    Tex bidirLastOutput;
+    uint32_t nNextOutputIndex=0;
+    const CVulkanTexture *pLastBaseTexture=nullptr;
+    fg::BidirTimelineState_t bidir;
+    bool bBidirQueuedReal=false,bBidirSameBaseComposite=false,bBaseLayer=false,valid=false;
+    bool bBidirProvenanceInitialized=false,bBidirSourceTimestampsReliable=false;
+    bool bCursorFreePrevious=false,bCursorFreeCurrent=false,bHudFreePrevious=false,bHudFreeCurrent=false;
+    uint64_t ulLastBaseCommitID=0,ulDeadlineGridIntervalNs=0,ulCurrentRealVblankNs=0;
+    uint64_t ulBidirLastFrontOpportunityNs=0,ulBidirConsumedFrameId=0;
+    uint64_t ulBidirGridIntervalNs=0,ulBidirDisplayChainGeneration=0;
+    uint64_t lastCompositeSeqNo=0,lastGeneratedSeqNo=0,lastLearningSeqNo=0;
+    uint64_t lastFramegenWorkSeqNo=0,lastBaseIngestSeqNo=0;
+    uint64_t currentFrameId=0,previousFrameId=0,currentPresentTimeNs=0,previousPresentTimeNs=0;
+    uint64_t ulVrrMidWakeNs=0,ulVrrMidTargetNs=0,ulVrrPanelIntervalNs=0;
+    uint64_t ulVrrAwaitingRealFrameId=0,ulVrrAwaitingCompositeSeqNo=0,ulVrrAwaitingCadenceNs=0;
+    uint32_t nDegradeSteps=0,nDegradeHold=0,nLastGeneratedSlot=0,nLastGenerationGapVblanks=0;
+    struct { uint64_t realFrameId=0; std::optional<uint64_t> correctedFlipNs; } causalAnchor;
+};
+// @vk 8561-8567
+// @vk 8677-8677
+// @vk 8856-8870
+// @vk 9053-9071
+// @vk 9126-9126
+// @vk 9216-9240
+// @vk 5781-5796
+// @vk 17756-17784
+void framegen_metrics_note_dropped_real(size_t) {}
+void framegen_metrics_note_discard(size_t) {}
+void framegen_metrics_note_ring_overflow() {}
+void framegen_metrics_note_reprime() {}
+void framegen_metrics_note_bidir_delay(uint64_t) {}
+void framegen_note_too_slow(bool,size_t n) { tooSlow+=n; }
+void vulkan_framegen_metrics_note_repeat() { ++repeats; }
+bool framegen_causal_deadline_enabled() { return enabled; }
+void framegen_causal_submit(uint64_t) { assert(false); }
+void framegen_refill_idle() { assert(false); }
+Tex framegen_base_present_composite(Tex,uint64_t,const FrameInfo_t*) { std::abort(); }
+Tex framegen_cursor_present_composite(Tex,uint64_t,const FrameInfo_t*,bool,bool) { std::abort(); }
+// @vk 9245-9263
+// @vk 9634-9637
+// @vk 9730-9737
+// @vk 9755-9942
+// @vk 9949-10012
+// @vk 14839-14888
+// @vk 10036-10184
+// @vk 10189-10356
+// @vk 13311-13311
+// @vk 13421-13507
+// @vk 8578-8614
+uint64_t framegen_fixed_slot_target_ns(uint32_t) { std::abort(); }
+enum class NetLearningSkip { History, OutputPool };
+void framegen_net_note_skip(NetLearningSkip) {}
+// @vk 13509-13563
+// @vk 14372-14378
+// @vk 15202-15211
+
+fg::DeadlineWorkClass_t framegen_causal_work_class(const FramegenEffective_t &) {
+    return fg::DeadlineWorkClass_t::FullPreparationAndWarp;
+}
+struct Probe { Tex reference; };
+bool framegen_submit_planned(const FramegenSlotRequest_t *requests, unsigned count,
+        uint32_t nGapVblanks, FramegenEffective_t, uint64_t ulCompositeSeqNo, unsigned,
+        bool, Probe *pColorProbe=nullptr, uint64_t=0, bool bDeadlineCostKeying=false,
+        uint64_t ulAnchorRealFrameId=0, bool bExplicitProvisional=false) {
+    assert(count && completed>=generation);
+    vector<SlotPlan_t> slots;
+    if (!framegen_submit_reserve_slots(requests,count,0,slots)) return false;
+    for (const auto &slot:slots) {
+        assert(id(slot.tex)!=id(g_DRM.m_VisibleFbIds));
+        imageSeq[id(slot.tex)] = ulCompositeSeqNo;
+    }
+    const uint64_t ulSeqNo=++generation, ulSubmitNs=nowNs;
+// @vk 13786-13822
+// @vk 13852-13855
+    g_framegenHistory.lastFramegenWorkSeqNo=ulSeqNo;
+    return true;
+}
+// @vk 14889-15010
+// @vk 15017-15194
+struct { struct { void add(int) {} } learningSkips; } g_framegenMetricsPendingEvents;
+struct { int begin(uint64_t) { std::abort(); } } g_framegenNetLearningPair;
+bool framegen_net_online_enabled() { return false; }
+// @vk 16216-16245
+bool g_bLoggedFramegenConfig=true;
+void framegen_log_real_config() {}
+void framegen_note_hud_in_history(bool,const char *) {}
+bool framegen_base_record_copy(const Tex &, uint64_t) { std::abort(); }
+// @vk 16537-16583
+bool generateBidir=false;
+uint64_t framegen_predicted_interval_ns() { return 3*T; }
+// @vk 16707-16716
+// @vk 16329-16349
+    constexpr uint64_t ulVblankIntervalNs=T;
+    if (!framegen_shift_real_history(false,pRealFrame,pRealFrame,ulCompositeSeqNo,
+            bCursorFreeRealFrame,bHudFreeRealFrame,pszHudInHistoryReason)) return;
+    const bool bVrrHybrid=hybrid, bCanSpeculate=true;
+    const uint64_t ulCadenceSampleNs=bSourceTimestampValid?ulSourceReadyTimeNs:0;
+// @vk 16781-16789
+    if (bidir)
+        framegen_bidir_plan_pair(ulPrevRealFrameTimeNs,now,ulPrevRealFrameTimeNs,now,T,
+            framegen_effective_config(0),ulCompositeSeqNo,0,generateBidir,true);
+}
+// @vk 9273-9283
+void framegen_log_output_ring_pressure(const char *) {}
+void vulkan_framegen_invalidate_history(const char *) { assert(blockRing); }
+void framegen_hud_note_submit(int,uint64_t) {}
+struct { struct Sample {uint64_t ulSeqNo;}; vector<Sample> pending; } g_CompositeTiming;
+std::optional<uint64_t> vulkan_composite(FrameInfo_t *frameInfo,void *pPipewireTexture,bool partial) {
+    assert(!partial && !pPipewireTexture);
+    constexpr bool increment=true,bCursorFreeHistory=false,bHudFreeHistory=false,oTimingSlot=false;
+    constexpr int nFramegenHudSlot=0;
+    const char *pszHudInHistoryReason=nullptr;
+    int cmdBuffer=1;
+    Tex pOutputOverride;
+// @vk 17091-17092
+// @vk 17171-17240
+    Tex pFramegenHistoryImage=compositeImage;
+    compositeId=id(compositeImage);
+    assert(compositeId != id(g_DRM.m_VisibleFbIds));
+// @vk 17673-17676
+    // Separate main-queue advancement represents intervening work on this device.
+    imageSeq[compositeId]=sequence;
+    ++newestSequence;
+// @vk 17687-17708
+// @vk 17710-17713
+
+// Count calls without changing the note function body or the caller's expression.
+void observe_note(uint64_t seq) {
+    if (seq!=submitSeq || seq==newestSequence || waits.empty() || waits.back()!=seq) {
+        std::fprintf(stderr,"wrong-sequence\n");
+        std::exit(23);
+    }
+    notes.push_back(seq);
+    vulkan_framegen_note_present_composite_seqno(seq);
+}
+
+// DRM preparation: observe the FB_ID actually written to the atomic request.
+// Model a single awake CRTC, one layer and the liftoff acceptance boundary.
+constexpr unsigned DRM_MODE_PAGE_FLIP_EVENT=1,DRM_MODE_PAGE_FLIP_ASYNC=2;
+constexpr unsigned DRM_MODE_ATOMIC_NONBLOCK=4,DRM_MODE_ATOMIC_ALLOW_MODESET=8;
+static bool modeChange=false;
+static void changeMode() {
+    modeChange=true;
+    g_DRM.pending.mode_id=make_shared<BackendBlob>();
+    g_DRM.needs_modeset=true;
+}
+bool g_bForceAsyncFlips=false,cv_drm_debug_disable_in_fence_fd=false;
+constexpr int g_nAlwaysSignalledSyncFile=72,k_nMaxLayers=1;
+static int mockReq=-1;
+int *drmModeAtomicAlloc() { assert(mockReq==-1); mockReq=0; return &mockReq; }
+void drmModeAtomicFree(int *r) { assert(r==&mockReq); mockReq=-1; }
+// @drm 3157-3188
+void observeRollback(drm_t *drm) { ++rollbacks; drm_rollback(drm); }
+#define drm_rollback observeRollback
+void liftoff_layer_set_property(int,const char *name,int val) {
+    if (string_view(name)=="FB_ID") mockReq=val;
+    else assert(string_view(name)=="IN_FENCE_FD" && val==72);
+}
+int drm_prepare_liftoff(drm_t *drm,const FrameInfo_t *frameInfo,bool needs_modeset) {
+    assert(frameInfo->layers.count()==1);
+    assert(needs_modeset==modeChange);
+    if (modeChange) {
+        assert(drm->flags & DRM_MODE_ATOMIC_ALLOW_MODESET);
+        assert((drm->pending.mode_id!=drm->current.mode_id)==(attempts.size()==1));
+    }
+// @drm 2929-2947
+        }
+    }
+    assert(id(drm->m_FbIdsInRequest)==unsigned(mockReq));
+    if (prepareResults.empty()) return 0;
+    int r=prepareResults.front();
+    prepareResults.pop_front();
+    return r;
+}
+int drm_prepare(drm_t *drm,bool async,const FrameInfo_t *frameInfo) {
+    // Permission to use VRR can remain set on a fixed-refresh connector when FG is off.
+    assert(frameInfo->allowVRR==(!enabled || hybrid));
+    assert(!async);
+    unsigned fb=id(frameInfo->layers.get(0).tex);
+    // A failed direct attempt can be followed by a newly selected composite.
+    // A mode retry, in contrast, has no intervening selection.
+    if (attempts.empty() || (attempts.front()==id(base) && submitSeq)) selectedAtPrepare=fb;
+    attempts.push_back(fb);
+    if (failedImport && attempts.size()==1)
+        frameInfo->layers.get(0).tex->GetBackendFb()->available=false;
+    assert(drm->m_FbIdsInRequest.empty());
+// @drm 3243-3244
+// @drm 3283-3288
+// @drm 3312-3316
+// @drm 3327-3334
+// @drm 3339-3341
+    }
+// @drm 3455-3479
+
+// @drm 561-565
+// @drm 773-815
+static DRMPresentCtx *ctx=nullptr;
+static unsigned beforeFlip=0;
+static uint64_t flipNs=0;
+static bool same(const Tag &a,const Tag &b) {
+    return a.ulPresentToken==b.ulPresentToken && a.ulRealFrameId==b.ulRealFrameId &&
+        a.ulSlotId==b.ulSlotId && a.ulCompositeSeqNo==b.ulCompositeSeqNo &&
+        a.ulTargetFlipNs==b.ulTargetFlipNs && a.ulCommitSubmitNs==b.ulCommitSubmitNs && a.eKind==b.eKind;
+}
+static void deliver() {
+    assert(ctx && g_DRM.uPendingFlipCount.value==1 && connector.feedback.CurrentPresentsInFlight()==1);
+    auto &m=g_displayFeedbackMailbox;
+    assert(m.nCount==0 && id(g_DRM.m_VisibleFbIds)==beforeFlip);
+    assert(id(g_DRM.m_QueuedFbIds)==requestedFB);
+    auto check=[&] {
+        assert(id(g_DRM.m_VisibleFbIds)==beforeFlip && id(g_DRM.m_QueuedFbIds)==requestedFB);
+        assert(g_DRM.uPendingFlipCount.value==1 && m.nCount==0 && nudges==int(flips));
+    };
+    if (badCrtc) {
+        page_flip_handler(9,0,1,1,88,ctx);
+        check();
+        assert(connector.feedback.CurrentPresentsInFlight()==0);
+        g_DRM.pCRTC=nullptr;
+        page_flip_handler(9,0,1,2,17,ctx);
+        check();
+        g_DRM.pCRTC=&crtc;
+    }
+    ++flips;
+    flipNs=(target/1000)*1000;
+    page_flip_handler(9,flips,flipNs/1'000'000'000,(flipNs/1000)%1'000'000,17,ctx);
+    assert(id(g_DRM.m_VisibleFbIds)==requestedFB && g_DRM.m_QueuedFbIds.empty());
+    assert(!g_DRM.uPendingFlipCount.value && connector.feedback.CurrentPresentsInFlight()==0);
+    assert(nudges==int(flips) && m.nCount==size_t(rec));
+    ctx=nullptr;
+    nowNs=flipNs+10'000;
+}
+int drmModeAtomicCommit(int fd,int *req,unsigned flags,DRMPresentCtx *pending) {
+    unsigned expected=DRM_MODE_ATOMIC_NONBLOCK|DRM_MODE_PAGE_FLIP_EVENT;
+    if (modeChange) expected|=DRM_MODE_ATOMIC_ALLOW_MODESET;
+    assert(fd==9 && flags==expected && *req>0 && !ctx);
+    assert(id(g_DRM.m_QueuedFbIds)==unsigned(*req) && g_DRM.m_FbIdsInRequest.empty());
+    assert(id(g_DRM.m_VisibleFbIds)==beforeFlip && g_DRM.uPendingFlipCount.value==1);
+    assert(connector.feedback.CurrentPresentsInFlight()==1 && g_displayFeedbackMailbox.nCount==0);
+    requestedFB=*req;
+    commits.push_back(*req);
+    observed=pending->tag;
+    assert(observed.ulCommitSubmitNs==nowNs);
+    if (reject) return reject;
+    ++commitAccepted;
+    ctx=pending;
+    if (inlineFlip) deliver();
+    return 0;
+}
+void Pending::wait(unsigned expected) {
+    assert(expected==1);
+    ++countWaits;
+    if (value==expected) deliver();
+    else assert(inlineFlip && !ctx && !value);
+}
+struct Cleanup { std::function<void()> fn; ~Cleanup(){ fn(); } };
+#define defer(code) Cleanup cleanup{[&](){ code }}
+// @shared 69-69
+enum CompositeDebugFlag { Heatmap=1, Markers=2, Markers_Partial=4 };
+static unsigned g_uCompositeDebug=0, g_uOutputRotation=0;
+static bool cv_composite_force=false,cv_drm_cursor_plane=false,g_bColorSliderInUse=false;
+static bool g_bOutputHDREnabled=false,g_bHDRItmEnable=false,g_bDebugDualGpuRoute=false;
+static std::string g_reshade_effect;
+bool ColorspaceIsHDR(int) { return false; }
+bool close_enough(float a,float b) { return a==b; }
+struct { struct { float flBacklightLutGain=1; } current; struct {bool enabled=false;} pending; } g_ColorMgmt;
+bool drm_supports_color_mgmt(drm_t *) { return true; }
+struct DRM:Backend {
+#define vulkan_framegen_note_present_composite_seqno observe_note
+// @drm 3939-4309
+#undef vulkan_framegen_note_present_composite_seqno
+// @drm 4482-4613
+} display;
+#undef defer
+#undef drm_rollback
+void wlsession_close_kms() { assert(g_DRM.m_VisibleFbIds.empty() && !ctx); }
+void shutdownDrm(drm_t *drm) {
+// @drm 1855-1874
+
+// Wayland sends are sinks. Only real input supplies a commit, serial and resource.
+struct wlr_surface {};
+struct wl_resource { unsigned id; };
+struct Route { wl_resource *resource; };
+using wlserver_presentation_feedback_ref=std::shared_ptr<Route>;
+static std::vector<unsigned> sent,callback,serials;
+static wl_resource resource;
+static wlr_surface surface;
+struct commit_t {
+    struct { std::optional<unsigned> serial; } present_timing;
+    uint64_t present_time=0,latch_time=0,predicted_present_time=0,earliest_present_time=0,earliest_latch_time=0;
+    vector<wlserver_presentation_feedback_ref> presentation_feedbacks;
+} client;
+struct steamcompmgr_win_t {
+    uint64_t last_commit_first_latch_time=0,last_commit_present_time=0,presentation_sequence=0;
+    unsigned appID=0;
+    bool receivedDoneCommit=false,unlockedForFrameCallback=false;
+    wlr_surface *current_surface() { return &surface; }
+    wlr_surface *main_surface() { return &surface; }
+} window;
+static uint64_t g_SteamCompMgrLimitedAppRefreshCycle=3*T,g_SteamCompMgrAppRefreshCycle=3*T;
+static bool cv_mangoapp_use_output_timing=false;
+auto get_window_last_done_commit_peek(steamcompmgr_win_t *) { return resource.id?&client:nullptr; }
+void wlserver_lock() {}
+void wlserver_unlock() {}
+void wlserver_app_presented(unsigned,uint64_t) { assert(false); }
+void wlserver_send_frame_done(wlr_surface *s,timespec *) { assert(s==&surface); callback.push_back(resource.id); }
+uint64_t window_refresh_cycle(steamcompmgr_win_t *) { return 3*T; }
+struct SurfaceInfo { uint64_t last_refresh_cycle=0,last_refresh_interval=0; } info;
+auto get_wl_surface_info(wlr_surface*) { return &info; }
+void wlserver_refresh_cycle(wlr_surface*,uint64_t,uint64_t) {}
+void wlserver_present_timing_report(auto &timing,auto...) {
+// @wl 1747-1747
+    if (serial) serials.push_back(*serial);
+}
+enum { WP_PRESENTATION_FEEDBACK_KIND_VSYNC=1, WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK=2,
+       WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY=4 };
+void wp_presentation_feedback_send_presented(wl_resource *r,auto...) {
+    assert(!serials.empty() && serials.back()==r->id && r->id!=0);
+    sent.push_back(r->id);
+}
+void wl_resource_destroy(wl_resource *r) { assert(r==&resource); }
+// @wl 1684-1725
+uint64_t timespec_to_nanos(timespec ts) { return ts.tv_sec*1'000'000'000ull+ts.tv_nsec; }
+int fixtureClock(int,timespec *ts) { *ts={time_t(nowNs/1'000'000'000),long(nowNs%1'000'000'000)}; return 0; }
+#define clock_gettime fixtureClock
+// @sc 6861-6900
+#undef clock_gettime
+// @sc 8372-8419
+
+// Paint arbitration and retirement. Inputs omit focus switching and tearing.
+bool hasRepaint=false,hasRepaintNonBasePlane=false,g_bFramegenCommitDeadline=false;
+uint64_t g_ulFramegenCommitDeadlineNs=0, ulFixedCommitDeadlineNs=0;
+bool g_bFramegenEarlyGeneratedInFlight=false;
+std::atomic<uint64_t> g_ulForceRepaintRequests{0};
+bool cv_adaptive_sync_ignore_overlay=false,cv_adaptive_sync=true;
+int cv_adaptive_sync_overlay_cycles=2,nIgnoredOverlayRepaints=0;
+uint64_t vulkan_framegen_fixed_refresh_commit_deadline_ns() { return 0; }
+bool vulkan_framegen_real_arrival_blocks_early_commit() { std::abort(); }
+bool vulkan_framegen_base_layer_active() { return false; }
+// @sc 8449-8457
+// @sc 10709-10820
+struct Focus { struct Cursor {void UpdatePosition() {}} *cursor=nullptr; } focus;
+bool is_fading_out(const Focus*) { return false; }
+static unsigned clientId=0;
+static vector<unsigned> clients;
+static int outcome;
+PaintOutcome_t paint_all(Focus *,bool async) {
+    auto *pConnector=&display;
+    FrameInfo_t frameInfo;
+    auto layer=frameInfo.layers.push();
+    layer->tex=base;
+    layer->ulCommitID=clientId;
+    layer->acquireReadyTimeNs=nowNs-10'000;
+// @sc 3204-3205
+// @sc 3544-3550
+    return eOutcome;
+}
+fg::RepaintRequestState_t s_RepaintRequests;
+fg::RepaintIteration_t s_LastRepaintIteration;
+fg::PaintReport_t lastReport;
+bool wasGenerated=false;
+void schedule(bool vblank,bool bIsVBlankFromTimer) {
+    auto *pPaintFocus=&focus;
+    const bool bVRR=hybrid,bVRRCanFlip=bVRR,bVrrHybridActive=vulkan_framegen_vrr_hybrid_active();
+// @sc 11472-11476
+    const bool bBidirActive=vulkan_framegen_bidir_active();
+    assert(!(bVrrHybridActive && bBidirActive));
+// @sc 11482-11497
+// @sc 11505-11506
+// @sc 10869-10872
+    const bool bTearing=false,bHasOverlay=false;
+// @sc 10883-11000
+    wasGenerated=bFramegenGeneratedPaint;
+// @sc 11030-11053
+        outcome=int(eOutcome);
+        lastReport=report;
+// @sc 11054-11056
+    if (repaintIteration.ended) hasRepaint=false;
+// @sc 11548-11549
+}
+
+// Compare the Valve policy *separately*, at identical lookup results for a
+// regular (non-CRTC-LUT) image. No upstream code enters the fork's Present.
+Tex vulkan_get_last_output_image(bool partial,bool defer,bool lut) {
+    assert(!lut);
+    return vulkan_get_last_output_image(partial,defer);
+}
+unsigned hypotheticalRepeat(bool bCursorRepaint=false,bool nonbase=false,bool lut=false,bool timerTick=true) {
+    const bool bVRRCanFlip=true,bIsVBlankFromTimer=timerTick,g_bSteamIsActiveWindow=true;
+    const bool cv_adaptive_sync_idle_hold=true,hasRepaintNonBasePlane=nonbase;
+    const int cv_adaptive_sync_cursor_min_fps=0;
+    const uint64_t s_ulLastContentPaintTime=nowNs;
+    bool bShouldPaint=false,bRepeatFrame=false;
+    int nIgnoredOverlayRepaints=0;
+// @Valve/sc 11885-11930
+    struct { unsigned serial=0; } g_ColorMgmt;
+    auto update_color_mgmt=[&]{ if(lut) ++g_ColorMgmt.serial; };
+// @Valve/sc 3411-3416
+    struct { bool bRepeatFrame; } frame{bRepeatFrame};
+    auto pFrameInfo=&frame;
+    const bool bNeedsFullComposite=enabled,m_bWasCompositing=display.m_bWasCompositing;
+    const bool m_bWasPartialCompositing=display.m_bWasPartialCompositing;
+    const bool m_bLastCompositeUsedCRTCLuts=false,m_bCRTCLutCompositeFailed=false;
+// @Valve/drm 5272-5278
+    if (!bShouldPaint || !bReuseLastComposite) return 0;
+    FrameInfo_t::Layer_t layer;
+    auto *baseLayer=&layer;
+// @Valve/drm 5346-5346
+    return id(layer.tex);
+}
+
+void framegen_net_profile_consume() {}
+void framegen_net_profile_flush() {}
+void framegen_color_probe_consume() {}
+void framegen_invalidate_deadline_shadow_content() {}
+struct { int learning; } g_framegenMotion;
+void reset() {
+// @vk 9431-9458
+}
+
+// Execute one opportunity. All ownership assertions are made before moving
+// to the next tick. Separate the real-composite result from the chosen tag.
+static const char *names[]={"real","generated","delayed","hold"};
+static void advance(uint64_t at) {
+    assert(at>nowNs);
+    target=at;
+    nowNs=at-1'000'000;
+    g_SteamCompMgrVBlankTime={ {target,target-2'000'000},target-2'000'000 };
+}
+static void checkClients() {
+    assert(clients==sent && clients==serials && clients==callback);
+    assert(window.presentation_sequence==clients.size());
+}
+static bool checkOwner(unsigned selected,unsigned requested, unsigned visible) {
+    return selected==requested && requested==visible;
+}
+static void step(bool real,bool timerTick=true,bool signalDeadline=false,bool sameTexture=false) {
+    ++tick;
+    assert(!ctx && g_DRM.m_QueuedFbIds.empty() && g_DRM.m_FbIdsInRequest.empty());
+    if (real) {
+        ++clientId;
+        if (!sameTexture) base=texture(10+clientId);
+        clients.push_back(clientId);
+        resource.id=clientId;
+        client.present_time=nowNs;
+        client.present_timing.serial=clientId;
+        client.presentation_feedbacks.push_back(make_shared<Route>(Route{&resource}));
+        window.receivedDoneCommit=true;
+        hasRepaint=true;
+    }
+    const auto &h=g_framegenHistory;
+    const auto inputId=g_framegenPresentState.ulCurrentRealFrameId;
+    const auto token=g_framegenPresentState.ulLastPresentToken;
+    const auto oldPending=g_framegenPresentState.bTagPending;
+    const auto oldTag=g_framegenPresentState.pendingTag;
+    const auto prevWait=countWaits;
+    const auto prevRollbacks=rollbacks;
+    const auto prevFlips=flips;
+    beforeFlip=id(g_DRM.m_VisibleFbIds);
+    auto previousSlot=h.pending.empty()?0:h.pending.front().ulSlotId;
+    auto previousReal=h.pending.empty()?0:h.pending.front().ulPresentRealFrameId;
+    auto previousSeq=h.pending.empty()?0:h.pending.front().ulCompositeSeqNo;
+    auto previousWork=h.pending.empty()?0:h.pending.front().seqNo;
+    auto previousTarget=h.pending.empty()?0:h.pending.front().ulTargetFlipNs;
+    auto previousFB=h.pending.empty()?0:id(h.pending.front().tex);
+    vector<Tex> blocked;
+    if (blockRing) blocked.assign(g_output.outputImages.begin(),g_output.outputImages.end());
+    rec=framegen_present_tracking_enabled();
+    requestedFB=compositeId=selectedAtPrepare=0;
+    submitSeq=0;
+    observed={};
+    lastReport={};
+    attempts.clear(); commits.clear(); queries.clear(); notes.clear(); waits.clear();
+    outcome=-1;
+    g_bFramegenCommitDeadline=signalDeadline;
+    g_ulFramegenCommitDeadlineNs=h.ulVrrMidWakeNs;
+    window.unlockedForFrameCallback=true;
+    steamcompmgr_flush_frame_done(&window);
+    handle_presented_for_window(&window);
+    checkClients();
+    schedule(true,timerTick);
+    checkClients();
+
+    const unsigned visible=id(g_DRM.m_VisibleFbIds);
+    bool accepted=flips!=prevFlips;
+    assert(accepted==(requestedFB && !reject));
+    assert(flips==commitAccepted && countWaits==prevWait+accepted && commits.size()<=1);
+    assert(visible==(accepted?requestedFB:beforeFlip));
+    assert(!ctx && !g_DRM.uPendingFlipCount.value && g_DRM.req==nullptr && mockReq==-1);
+    if (modeChange) {
+        assert(g_DRM.pending.mode_id==g_DRM.current.mode_id);
+        assert(g_DRM.needs_modeset==!accepted);
+        assert(size_t(rollbacks-prevRollbacks)==attempts.size()-accepted);
+    }
+    assert(g_DRM.m_QueuedFbIds.empty() && g_DRM.m_FbIdsInRequest.empty());
+    assert(!beforeFlip || accepted || g_DRM.m_VisibleFbIds.front()->GetRefCount()>0);
+    assert(prepareResults.empty());
+    assert(notes.size()==(submitSeq?1u:0u) && waits==notes && resetWaits.empty());
+    assert(!submitSeq || (submitSeq==notes.front() && id(vulkan_get_last_output_image(false,false))==compositeId));
+    assert(submitSeq || !compositeId);
+    if (outcome<0) assert(!submitSeq && !requestedFB && attempts.empty());
+    if (rec) {
+        assert(g_framegenPresentState.ulLastPresentToken==token+(outcome>=0));
+        assert(g_framegenPresentState.ulCurrentRealFrameId==inputId+real);
+        assert(!submitSeq || g_framegenPresentState.ulCurrentRealCompositeSeqNo==submitSeq);
+        const auto &tag=g_framegenPresentState.pendingTag;
+        if (outcome<0) {
+            assert(oldPending==g_framegenPresentState.bTagPending && same(oldTag,tag));
+        } else if (!requestedFB) {
+            assert(g_framegenPresentState.bTagPending && tag.ulPresentToken==token+1);
+            assert(!tag.ulCommitSubmitNs);
+            if (wasGenerated) {
+                assert(tag.eKind==(bidir?Kind::DelayedReal:Kind::Generated));
+                assert(previousFB==selectedAtPrepare && tag.ulSlotId==previousSlot);
+                assert(tag.ulRealFrameId==previousReal && tag.ulCompositeSeqNo==previousSeq);
+                assert(tag.ulTargetFlipNs==previousTarget);
+            } else {
+                assert(tag.eKind==Kind::Real && tag.ulRealFrameId==clientId && !tag.ulSlotId);
+                assert(tag.ulCompositeSeqNo==submitSeq && compositeId==selectedAtPrepare);
+            }
+        } else assert(!g_framegenPresentState.bTagPending);
+    }
+    auto &m=g_displayFeedbackMailbox;
+    assert(m.nCount==size_t(rec && requestedFB));
+    if (m.nCount) {
+        const auto &feedback=m.records[m.nRead];
+        assert(same(feedback.tag,observed) && observed.ulPresentToken==token+1);
+        assert(feedback.bPresented==accepted && feedback.bTimestampValid==accepted);
+        assert(feedback.ulActualFlipNs==(accepted?flipNs:0) && feedback.ulBackendSequence==(accepted?flips:0));
+        assert(observed.ulTargetFlipNs);
+        if (observed.eKind==Kind::Real) {
+            assert(observed.ulRealFrameId==clientId && !observed.ulSlotId && observed.ulCompositeSeqNo==submitSeq);
+            assert(selectedAtPrepare==(submitSeq?compositeId:id(base)));
+        } else if (observed.eKind==Kind::DelayedReal || observed.eKind==Kind::Generated) {
+            assert(previousFB==selectedAtPrepare && observed.ulSlotId==previousSlot);
+            assert(observed.ulCompositeSeqNo==previousSeq && observed.ulRealFrameId==previousReal);
+            assert(previousTarget==observed.ulTargetFlipNs);
+            if (observed.eKind==Kind::Generated) {
+                assert(previousWork!=previousSeq && previousWork!=0 && previousWork<=completed);
+                assert(std::ranges::find(queries,previousWork)!=queries.end());
+                assert(!lastReport.presented);
+            } else assert(lastReport.presented==previousSeq && !previousWork);
+        } else {
+            assert(observed.eKind==Kind::Hold && observed.ulCompositeSeqNo==submitSeq);
+        }
+        if (observed.eKind!=Kind::Hold && observed.ulCompositeSeqNo)
+            assert(imageSeq.at(selectedAtPrepare)==observed.ulCompositeSeqNo);
+        if (accepted && !checkOwner(selectedAtPrepare,requestedFB,visible)) {
+            assert(scenario=="retry" || scenario=="bidir-retry");
+            assert(attempts.size()==2 && attempts[1]==id(base));
+            hold="retry-owner";
+        }
+        if (accepted && observed.eKind==Kind::Hold && beforeFlip!=visible && lastReport.verdict==fg::FlipVerdict_t::Older) {
+            assert(scenario=="bidir-reject");
+            hold="unshown-hold";
+        }
+        if (observed.eKind==Kind::Real) framegen_apply_vrr_flip_feedback(feedback);
+        m.nRead=(m.nRead+1)%k_nDisplayFeedbackMailboxCapacity;
+        m.nCount--;
+    }
+    if (!requestedFB && outcome==int(PaintOutcome_t::Presented)) {
+        assert(scenario=="bidir-vt" || scenario=="no-mode" || scenario=="gen-vt");
+        hold=lastReport.presented?"unsubmitted-retirement":"unsubmitted-presented";
+    }
+    if (outcome==int(PaintOutcome_t::Failed))
+        assert(s_LastRepaintIteration.retiredOverlay && !s_LastRepaintIteration.held);
+    if (submitSeq && bidir) assert(lastReport.composited==submitSeq);
+    assert(!vulkan_framegen_bidir_take_paint_report().composited);
+    unsigned visibleRefs=visible?g_DRM.m_VisibleFbIds.front()->GetRefCount():0;
+    assert(!visible || (visibleRefs && std::ranges::find(removed,visible)==removed.end()));
+    assert(!submitSeq || (!waits.empty() && mainDone>=submitSeq));
+    const auto &unsubmitted=g_framegenPresentState.pendingTag;
+    const bool pendingTag=g_framegenPresentState.bTagPending;
+    std::printf("step=%u tick_ns=%lu client=%u work=%lu query_count=%zu composite=%u seq=%lu latest=%lu notes=%zu waits=%zu "
+                "before=%u selected=%u retry=%u requested=%u accepted=%d visible=%u feedback=%s kind=%s token=%lu "
+                "real=%lu slot=%lu source=%lu target_ns=%lu flip_ns=%lu paint=%d held=%d presented_seq=%lu "
+                "overlay_carrier=%lu force_carrier=%lu pending=%zu client_feedback=%zu "
+                "first=%u modeset=%d rollbacks=%d visible_refs=%u read_a=%u read_b=%u pinned_work=%lu "
+                "tag_pending=%d unsubmitted_kind=%s unsubmitted_seq=%lu overlay_pending=%d force_pending=%lu yielded=%d ended=%d\n",
+                tick,target,clientId,previousWork,queries.size(),compositeId,submitSeq,newestSequence,notes.size(),waits.size(),
+                beforeFlip,selectedAtPrepare,attempts.size()>1?attempts[1]:0,requestedFB,int(accepted),visible,
+                !requestedFB||!rec?"none":accepted?"success":"rejected",!requestedFB||!rec?"none":names[int(observed.eKind)],
+                observed.ulPresentToken,observed.ulRealFrameId,observed.ulSlotId,observed.ulCompositeSeqNo,
+                observed.ulTargetFlipNs,accepted?flipNs:0,outcome,int(s_LastRepaintIteration.held),lastReport.presented,
+                s_LastRepaintIteration.overlay_carrier(),s_LastRepaintIteration.forced_carrier(),h.pending.size(),sent.size(),
+                attempts.empty()?0:attempts.front(),int(modeChange),rollbacks-prevRollbacks,visibleRefs,
+                id(h.genReadA),id(h.genReadB),h.genReadSeqNo,int(pendingTag),
+                pendingTag?names[int(unsubmitted.eKind)]:"none",pendingTag?unsubmitted.ulCompositeSeqNo:0,
+                int(hasRepaintNonBasePlane),g_ulForceRepaintRequests.load(),int(s_LastRepaintIteration.yielded),
+                int(s_LastRepaintIteration.ended));
+}
+static void hybridTrace() {
+    const auto &h=g_framegenHistory;
+    step(true);
+    assert(!vulkan_framegen_has_pending_generated_frame());
+    advance(target+3*T);
+    vector<Tex> reserved;
+    if (scenario=="gen-no-slot")
+        reserved.assign(g_output.framegenOutputImages.begin(),g_output.framegenOutputImages.end());
+    step(true,true,false,true); // the same texture is a new client commit
+    if (!reserved.empty()) {
+        assert(h.pending.empty() && generation==700 && !h.genReadSeqNo && !h.ulVrrMidWakeNs);
+        reserved.clear();
+        advance(target+T); step(false);
+        assert(!requestedFB && outcome==-1);
+        return;
+    }
+    assert(h.pending.size()==1 && h.pending.front().seqNo==701 && h.pending.front().ulCompositeSeqNo==submitSeq);
+    assert(h.genReadSeqNo==701 && h.genReadA==h.previousReal && h.genReadB==h.currentReal);
+    assert(h.ulVrrMidTargetNs==target+15'000'000 && h.ulVrrMidWakeNs==target+14'000'000);
+    const unsigned realFB=compositeId;
+    assert(hypotheticalRepeat()==realFB);
+    const auto mid=h.ulVrrMidTargetNs, wake=h.ulVrrMidWakeNs;
+    if (scenario!="late") completed=generation;
+    if (scenario=="inflight") {
+        ++connector.feedback.m_uQueuedPresents;
+        assert(!hypotheticalRepeat());
+        advance(mid); step(false,false,true);
+        assert(!requestedFB && h.pending.size()==1 && queries.empty());
+        --connector.feedback.m_uQueuedPresents;
+        return;
+    }
+    if (scenario=="early") {
+        advance(mid);
+        nowNs=wake-1;
+        step(false,false,true);
+        assert(!requestedFB && queries.empty() && h.pending.size()==1);
+        nowNs=wake+1;
+    } else advance(mid);
+    if (scenario=="race") {
+        step(true,false,true);
+        assert((observed.eKind==Kind::Real && requestedFB) && !wasGenerated && id(g_DRM.m_VisibleFbIds)==compositeId);
+        assert(!h.pending.empty() && h.pending.front().ulPresentRealFrameId==3);
+        return;
+    }
+    if (scenario=="gen-busy") reject=-EBUSY;
+    if (scenario=="gen-denied") reject=-EACCES;
+    if (scenario=="gen-prepare") prepareResults={-EINVAL};
+    if (scenario=="gen-defer") prepareResults={-EAGAIN};
+    if (scenario=="gen-vt") prepareResults={-EACCES};
+    if (scenario=="overlay") hasRepaintNonBasePlane=true;
+    step(false,scenario=="overlay",true);
+    assert(h.pending.empty() && !vulkan_framegen_vrr_hybrid_wake_deadline_ns());
+    if (scenario.starts_with("gen-")) {
+        assert(wasGenerated && !submitSeq && !notes.size() && selectedAtPrepare==500);
+        assert((queries==vector<uint64_t>{701,701}) && rollbacks==1);
+        assert(id(g_DRM.m_VisibleFbIds)==realFB && !g_output.framegenOutputImages[0]->IsInUse());
+        assert(reject ? (requestedFB==500 && observed.eKind==Kind::Generated) : !requestedFB);
+        if (scenario=="gen-defer") {
+            assert(outcome==int(PaintOutcome_t::Deferred) && !s_LastRepaintIteration.ended);
+        } else assert(outcome==int(scenario=="gen-vt" ? PaintOutcome_t::Presented : PaintOutcome_t::Failed));
+        assert(g_framegenPresentState.bTagPending==!reject);
+        reject=0;
+        advance(target+T); step(false);
+        assert(!requestedFB && id(g_DRM.m_VisibleFbIds)==realFB);
+        advance(target+T); step(true);
+        assert(requestedFB==compositeId && observed.eKind==Kind::Real && observed.ulRealFrameId==3);
+        return;
+    }
+    if (scenario=="late") {
+        assert(tooSlow==1 && queries==vector<uint64_t>{701} && !wasGenerated);
+        assert(!requestedFB && !submitSeq && id(g_DRM.m_VisibleFbIds)==realFB);
+        // A logical drop must not release an in-flight batch's input images.
+        auto *a=h.genReadA.get();
+        auto *b=h.genReadB.get();
+        g_framegenHistory.previousReal=nullptr;
+        g_framegenHistory.currentReal=nullptr;
+        framegen_release_completed_read_pins();
+        assert(h.genReadSeqNo==701 && a->IsInUse() && b->IsInUse());
+        completed=701;
+        framegen_release_completed_read_pins();
+        assert(!h.genReadSeqNo && !a->IsInUse() && b->IsInUse()); // b is still visible
+        return;
+    }
+    assert(observed.eKind==Kind::Generated && wasGenerated && requestedFB==500 && !submitSeq);
+    assert((queries==vector<uint64_t>{701,701}));
+    assert(id(vulkan_get_last_output_image(false,false))==realFB);
+    assert(display.m_bWasCompositing && !display.m_bWasPartialCompositing);
+    if (scenario=="early") return;
+    if (scenario=="overlay") {
+        assert(hasRepaintNonBasePlane && s_LastRepaintIteration.yielded);
+        advance(target+T); step(true);
+        assert(!hasRepaintNonBasePlane && s_LastRepaintIteration.retiredOverlay);
+        assert(observed.eKind==Kind::Real && requestedFB==compositeId);
+        return;
+    }
+    advance(target+T);
+    const auto oldRepeats=repeats;
+    step(false);
+    assert(outcome==-1 && !requestedFB && repeats==oldRepeats+1 && id(g_DRM.m_VisibleFbIds)==500);
+    unsigned candidate=hypotheticalRepeat();
+    stale=candidate==realFB && !checkOwner(candidate,candidate,id(g_DRM.m_VisibleFbIds));
+    assert(stale && !hypotheticalRepeat(true) && !hypotheticalRepeat(false,true)
+           && !hypotheticalRepeat(false,false,true) && !hypotheticalRepeat(false,false,false,false));
+    std::printf("valve_repeat=%u visible=%u would_replace_generated=1\n",candidate,id(g_DRM.m_VisibleFbIds));
+    // Only the KMS reference protects the displayed slot. Force the allocator
+    // to start there, then replace the scanout and observe its release.
+    auto *shown=g_output.framegenOutputImages[0].get();
+    assert(!shown->GetRefCount() && shown->IsInUse());
+    g_framegenHistory.nNextOutputIndex=0;
+    FramegenSlotRequest_t request{.targetFlipNs=target+T};
+    vector<SlotPlan_t> slots;
+    assert(framegen_submit_reserve_slots(&request,1,0,slots) && id(slots[0].tex)==501);
+    slots.clear();
+    advance(target+T); step(true);
+    assert(requestedFB==compositeId && !shown->IsInUse());
+}
+
+static void delayedTrace() {
+    const auto &h=g_framegenHistory;
+    step(true);
+    for (unsigned i=0;i<60 && h.pending.empty();++i) {
+        advance(target+2*T);
+        step(true);
+    }
+    assert(!h.pending.empty() && h.pending.front().bReal && observed.eKind==Kind::Hold);
+    // Keep scalar observations. Copying a pending entry would pin its texture.
+    const auto firstTarget=h.pending.front().ulTargetFlipNs;
+    const auto firstSeq=h.pending.front().ulCompositeSeqNo;
+    const auto firstId=id(h.pending.front().tex);
+    assert(firstTarget>target && firstSeq==submitSeq);
+    // Take a fresh force and overlay while that endpoint is still queued.
+    advance(target+2*T);
+    assert(target<firstTarget);
+    hasRepaintNonBasePlane=true;
+    g_ulForceRepaintRequests=1;
+    generateBidir=scenario=="bidir-mixed";
+    step(true);
+    assert(observed.eKind==Kind::Hold && !hasRepaintNonBasePlane && g_ulForceRepaintRequests==1);
+    auto carrier=submitSeq;
+    assert(s_LastRepaintIteration.overlay_carrier()==carrier && s_LastRepaintIteration.forced_carrier()==carrier);
+    const bool mixed=generateBidir;
+    generateBidir=false;
+    if (mixed) {
+        assert(h.pending.size()==3 && !h.pending[1].bReal && h.pending[1].seqNo==701);
+        assert(h.pending[1].ulCompositeSeqNo==carrier && h.pending[1].ulTargetFlipNs==firstTarget+T);
+        completed=generation;
+    }
+    const unsigned endpoint=mixed?2:1;
+    const auto nextTarget=h.pending.at(endpoint).ulTargetFlipNs;
+    const auto nextId=id(h.pending.at(endpoint).tex);
+    assert(h.pending.at(endpoint).bReal && h.pending.at(endpoint).ulCompositeSeqNo==carrier && nextId!=firstId);
+    advance(firstTarget);
+    if (scenario=="bidir-retry") { changeMode(); prepareResults={-EINVAL,0}; }
+    if (scenario=="bidir-reject") reject=-EBUSY;
+    step(true);
+    assert(observed.eKind==Kind::DelayedReal && observed.ulCompositeSeqNo==firstSeq);
+    assert(selectedAtPrepare==firstId && observed.ulCompositeSeqNo!=submitSeq);
+    if (scenario=="bidir-retry") {
+        assert(id(g_DRM.m_VisibleFbIds)==id(base) && id(base)!=firstId);
+        assert(string_view(hold)=="retry-owner" && s_LastRepaintIteration.retiredThroughSeq==firstSeq);
+        return;
+    }
+    if (scenario=="bidir-reject") {
+        assert(rollbacks==1 && id(h.bidirLastOutput)==firstId && beforeFlip!=firstId);
+        assert(outcome==int(PaintOutcome_t::Failed) && !s_LastRepaintIteration.overlay_carrier());
+        reject=0;
+        advance(target+T);
+        assert(target<nextTarget);
+        step(true);
+        assert(observed.eKind==Kind::Hold && requestedFB==firstId && beforeFlip!=requestedFB);
+        assert(string_view(hold)=="unshown-hold");
+        return;
+    }
+    assert(s_LastRepaintIteration.overlay_carrier()==carrier && g_ulForceRepaintRequests==1);
+    if (mixed) {
+        assert(!h.pending.front().bReal && id(h.pending.front().tex)==500);
+        advance(firstTarget+T); step(false);
+        assert(observed.eKind==Kind::Generated && requestedFB==500 && !submitSeq && !lastReport.presented);
+        assert(s_LastRepaintIteration.overlay_carrier()==carrier && s_LastRepaintIteration.forced_carrier()==carrier);
+        assert(id(h.pending.at(0).tex)==nextId && nextTarget==target+T);
+    }
+    advance(nextTarget);
+    if (scenario=="bidir-vt") prepareResults={-EACCES};
+    step(false);
+    assert(wasGenerated && !submitSeq && lastReport.presented==carrier && selectedAtPrepare==nextId);
+    assert(!s_LastRepaintIteration.overlay_carrier() && !s_LastRepaintIteration.forced_carrier());
+    assert(!g_ulForceRepaintRequests);
+    if (scenario=="bidir-vt") {
+        assert(!requestedFB && id(g_DRM.m_VisibleFbIds)==firstId);
+        assert(string_view(hold)=="unsubmitted-retirement");
+    } else {
+        assert(requestedFB==nextId && observed.eKind==Kind::DelayedReal);
+    }
+}
+static void standardTrace() {
+    if (scenario=="direct") { enabled=false; metrics=true; }
+    if (scenario=="no-mode") {
+        g_DRM.current.mode_id.reset();
+        changeMode();
+        prepareResults={-EINVAL};
+        step(true);
+        assert(submitSeq && !requestedFB && attempts.size()==1 && g_DRM.m_VisibleFbIds.empty());
+        assert(string_view(hold)=="unsubmitted-presented");
+        advance(target+T);
+        changeMode();
+        step(true);
+        assert(g_DRM.current.mode_id && !g_DRM.needs_modeset && requestedFB==compositeId);
+        assert(observed.eKind==Kind::Real && observed.ulRealFrameId==2);
+        return;
+    }
+    step(true);
+    assert(submitSeq && requestedFB==compositeId && observed.eKind==Kind::Real);
+    advance(target+T);
+    if (scenario=="direct") {
+        step(true);
+        assert(!submitSeq && requestedFB==id(base) && !display.m_bWasCompositing);
+        advance(target+T); cv_composite_force=true;
+        step(true);
+        assert(submitSeq && requestedFB==compositeId && display.m_bWasCompositing);
+        advance(target+T); cv_composite_force=false; failedImport=true;
+        step(true);
+        assert(attempts.size()==2 && attempts[0]==id(base) && requestedFB==compositeId && rollbacks==1);
+        return;
+    }
+    if (scenario=="reset" || scenario=="retired") {
+        g_device.gatedBase=g_framegenHistory.lastBaseIngestSeqNo=++newestSequence;
+        g_framegenHistory.lastFramegenWorkSeqNo=++generation;
+        auto &pool=g_output.framegenOutputImages;
+        pool.emplace_back(new CVulkanTexture(900));
+        if (scenario=="retired") { completed=generation; mainDone=newestSequence; }
+        const unsigned visible=id(g_DRM.m_VisibleFbIds);
+        reset();
+        assert(!alive[900] && !g_framegenHistory.valid && id(g_DRM.m_VisibleFbIds)==visible);
+        if (scenario=="retired") assert(resetWaits.empty());
+        else assert((resetWaits==vector<uint64_t>{generation,newestSequence}));
+        std::printf("reset_waits=%zu fg=%lu base=%lu visible=%u\n",resetWaits.size(),completed,mainDone,visible);
+        return;
+    }
+    if (scenario=="ring-full") blockRing=true;
+    else if (scenario=="missing-fb") { failedImport=true; prepareResults={-EINVAL}; }
+    else if (scenario=="failed-retry") { changeMode(); prepareResults={-EINVAL,-EIO}; }
+    else if (scenario=="retry") { changeMode(); prepareResults={-EINVAL,0}; }
+    else if (scenario=="busy") reject=-EBUSY;
+    else if (scenario=="denied") reject=-EACCES;
+    else if (scenario=="inline-flip") inlineFlip=badCrtc=true;
+    else std::abort();
+    step(true);
+    if (blockRing) {
+        assert(outcome==int(PaintOutcome_t::Failed) && !submitSeq && attempts.empty() && polls==1);
+    } else if (reject) {
+        assert(outcome==int(PaintOutcome_t::Failed) && requestedFB && rollbacks==1);
+        assert(beforeFlip==id(g_DRM.m_VisibleFbIds) && !connector.feedback.CurrentPresentsInFlight());
+    } else if (scenario=="retry") {
+        assert(requestedFB==id(base) && string_view(hold)=="retry-owner");
+    } else if (inlineFlip) {
+        assert(requestedFB==compositeId && flips==2);
+    } else {
+        assert(!requestedFB && attempts.size()==2 && polls==1 && dirtied==1 && rollbacks==2);
+    }
+}
+int main(int argc,char **argv) {
+    assert(argc==2);
+    scenario=argv[1];
+    std::setvbuf(stdout,nullptr,_IOLBF,0);
+    hybrid=scenario=="hybrid" || scenario=="early" || scenario=="late" || scenario=="race" || scenario=="inflight"
+           || scenario=="overlay" || scenario.starts_with("gen-");
+    bidir=scenario.starts_with("bidir");
+    g_DRM.pending.mode_id=g_DRM.current.mode_id=make_shared<BackendBlob>();
+    for (unsigned i=0;i<(scenario=="direct"?3:fg::output_ring_size_for_multiplier(g_nFramegenMultiplier));++i)
+        g_output.outputImages.emplace_back(new CVulkanTexture(100+i));
+    if (hybrid || bidir)
+        for (unsigned i=0;i<2*g_nFramegenMultiplier;++i)
+            g_output.framegenOutputImages.emplace_back(new CVulkanTexture(500+i));
+    // Force the output ring to skip one pinned image when generation is active.
+    Tex pin=scenario=="direct"?nullptr:g_output.outputImages[1];
+    advance(target);
+    if (hybrid) hybridTrace();
+    else if (bidir) delayedTrace();
+    else standardTrace();
+    checkClients();
+    // Shutdown starts quiescent. Supply a final completion to the fake device
+    // for any additional work scheduled on the last tick, without a host wait.
+    if (completed<generation) {
+        assert(g_framegenHistory.genReadSeqNo==generation);
+        completed=generation;
+    }
+    framegen_release_completed_read_pins();
+    assert(!g_framegenHistory.genReadSeqNo && !g_framegenHistory.genReadA && !g_framegenHistory.genReadB);
+    assert(g_DRM.m_VisibleFbIds.at(0)->GetRefCount()>0);
+    auto survivor=texture(988);
+    auto early=texture(989);
+    early=nullptr;
+    assert(removed.back()==989);
+    size_t before=removed.size();
+    shutdownDrm(&g_DRM);
+    assert(g_DRM.fd==-1 && g_DRM.m_VisibleFbIds.empty());
+    survivor=nullptr;
+    assert(removed.size()<=before+1 && std::ranges::find(removed,988)==removed.end());
+    g_output={}; base=nullptr; pin=nullptr; g_framegenHistory={};
+    assert(std::ranges::count(alive,true)==0 && !FbLifetime::live && !ctx && !g_displayFeedbackMailbox.nCount);
+    std::printf("case=%s steps=%u flips=%u client_events=%zu kms_waits=%u hold=%s stale=%d\n",
+                argv[1],tick,flips,sent.size(),countWaits,hold,int(stale));
+}

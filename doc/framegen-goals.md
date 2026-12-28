@@ -12,14 +12,14 @@ or automated threshold is identified. They do not change runtime policy.
 
 | Priority | First deliverable | What it unlocks |
 |---|---|---|
-| 0. Trust the comparison | A known build and a complete, matched set of observations | Distinguish a real regression from missing evidence |
+| 0. Trust the comparison | Pin the fork, reconcile parallel work and reproduce the control build | Distinguish a real regression from a different source tree or missing evidence |
 | 1. Protect frames and their owners | Replay identity, ordering, rejection and retirement through failures | Change policy or ownership without guessing |
 | 2. Establish binary cost | Compare the optimized callers, shaders, interfaces and enabled paths | Isolate a necessary refactor from an optimization |
 | 3. Bound real-frame delay | Locate the first late stage and measure client backpressure | Choose between client, compositor, GPU or display work |
 | 4. Stabilize pacing | Explain lost opportunities, bursts and recovery under load | Budget the time actually available to generate |
 | 5. Increase useful throughput | Show more useful output or lower resource cost at equal service | Spend demonstrated headroom on image quality |
 | 6. Improve moving images | Verify numerical parity, held-out sequences and player preference | Decide which algorithm deserves wider use |
-| 7. Qualify and migrate | Pass affected configurations and retire the previous implementation | Ship or roll back one coherent change |
+| 7. Qualify and migrate | Pass affected configurations on the fork and check the Valve integration branch | Ship or roll back one coherent change |
 
 **First controlled workload.** Start with a repeatable scene, fixed output
 rate H and a verified source rate H/2. Use OFF and causal Checked x2. With
@@ -37,6 +37,102 @@ backpressure before optimizing a shader. If timely work misses selection,
 establish why before changing its cost or starting it earlier.
 
 ## 0. Trust the comparison
+
+### Keep the fork reproducible
+
+The fixed source reference is the published gamescope-gameslop `master` at
+`6441a18163854ae79d43e25addb076c475e42d46` (local annotated tag
+`baseline/gamescope-gameslop-6441a1816`). Use the full ID in other clones.
+Keep this reference fixed as both remotes advance. It identifies committed
+source and submodule revisions. Qualify its binaries and timing separately.
+Record the exact harness revision too, so both arms use the same measurements
+even when the harness is newer than the control.
+
+Keep one `gamescope` entry in the shared Repowise workspace. It describes
+the primary checkout. For each parallel worktree, record its HEAD, branch or
+detached state, index, working changes and untracked inputs separately.
+Before selecting work for migration, account for **every** candidate change.
+
+| Disposition | Evidence and action |
+|---|---|
+| Integrated | Locate the matching change and verify the intended behavior still exists. Do not replay it. |
+| Superseded | Identify the replacement or deliberate removal. Keep the old experiment as evidence. |
+| Unique | Identify the missing behavior and its owner. Reproduce the need before proposing a port. |
+| Unresolved | Keep it isolated until the difference and its dependencies are understood. |
+
+Use ancestry, tree and patch comparisons to narrow the review. An ancestor
+can have been reverted, and a replay can carry the same change under a new
+ID. Check merge results against both parents. Preserve dirty work in place.
+Require zero unresolved dependencies in the unit being moved.
+
+**Worktree checkpoint, 2026-12-28.** This inventory predates this plan edit.
+Refresh with `git worktree list --porcelain` and per-checkout
+`git status --short --untracked-files=all` before using it. Counts exclude
+ignored files. No changes were staged in any checkout.
+
+| Checkout | HEAD | State at inventory |
+|---|---|---|
+| gamescope | `4f5a89db2` | Two measurement commits past the reference. Five modified files and two untracked logs remain separate. |
+| gamescope-base | `a2122191a` | Clean detached historical control. Its source predates the fixed reference. |
+| gamescope-exp | `a2122191a` | One modified file removes the old double-wake guard for a bisect. The fork now uses `VBlank::TargetFloor`. Preserve the experiment separately. |
+| gamescope-wip-framegen-tune | `5a4b55b72` | 12 modified and 43 untracked files. Review renderer, HUD documentation and Vapor differences by intent. Check the unique benchmark caveat against original logs. |
+| wt-spatial-learning | `65b6bb6d5` | Clean detached tree. Compared with `bab390758`, only local agent tooling differs. |
+| gamescope-rebase | `6aeca04fe` | Clean but incomplete November trial. Keep separate from the integration branch. |
+
+### Track Valve independently
+
+Keep `master` on the fork. Start `integration/valve-master` at the fixed
+reference and track Valve's `upstream/master` there. At the start of each
+integration cycle and before each promotion, fetch Valve's branch, pin the tip
+and record the last qualified upstream commit. A tracking relationship
+does not mean the upstream changes have landed.
+
+At the checkpoint, the fork and Valve `7b1e43e0d` share `4d9bd7c79`.
+The fixed fork has 364 commits outside that ancestor and Valve has 133.
+These counts include replayed history. The three-way preview found 13
+conflicting paths and 15 other paths changed on both sides. Review all 28
+and their callers. Start with repeated-composite reuse in DRM, the sequence
+that owns each presented image, and its interaction with generated frames.
+Then check the Wayland thread and lifetime changes, WSI swapchain retirement,
+fixed-refresh wakeups, HDR formats and shader bindings.
+
+The November trial reached `8e0a5beed` (12 upstream commits). Its DRM path
+uses a composite result outside its scope and assumes the last output can
+be reused during frame generation. Keep that trial out of timing comparisons.
+The historical merge `dc8affc5f` took its second parent's tree verbatim.
+Replaying both sides would reintroduce older copies of the work.
+
+1. Compare the common ancestor, fork and pinned Valve tip. Preview conflicts
+   without touching a checkout. Review shared behavior even when Git merges
+   cleanly, especially frame ownership, client feedback, waits and wakeups.
+2. Qualify small dependency-ordered batches in isolation. Keep upstream fixes
+   where they satisfy the fork's contracts. Record the upstream IDs, remaining
+   fork adaptations, affected configurations, test results and rollback point.
+   Never count a clean merge as a passed build or runtime check.
+3. Compare the fork change against its immediate parent **and** the fixed
+   reference to catch cumulative drift. Repeat against the integration parent
+   to isolate the cost of adapting to Valve. Run comparable OFF paths against
+   stock Valve where possible. Keep fork-only modes on matched fork controls.
+   Advance the qualified point only after the affected checks below pass.
+
+### Decide what counts as an improvement
+
+For a health refactor, identify the concrete maintenance problem and show its
+removal with the same analyzer and scope. Preserve observable behavior. Keep
+each performance loss within measured A/A noise **and** its predeclared
+budget. A noisy control cannot relax the budget. For an optimization,
+also demonstrate a useful gain above noise on the primary metric. In both
+cases a regression in an affected workload blocks promotion, even when the
+average improves. Review the worst row and any missing evidence explicitly.
+
+**First qualification.** Reproduce the fixed build, then measure A/A, OFF,
+forced-composition OFF where supported and causal Checked x2. Use the
+controlled workload above. Require 750 fresh reals in each arm, zero generated
+in OFF and 750 generated in ON, with zero slow drops and late generated frames.
+Require zero steady repeats in ON. Keep separate diagnostic traces for
+post-submit readiness. Resolve the first delayed stage before retuning it.
+
+### Collect comparable observations
 
 Declare the affected configurations **before** collecting a candidate. One row
 means one workload and scene, source cap and present policy, output size and
@@ -98,6 +194,46 @@ and `vulkan_sync2`. For GPU changes follow the
 [runtime contracts](framegen-maintenance.md#non-negotiable-runtime-contracts)
 and [validation by change class](framegen-maintenance.md#validation-by-change-class).
 CPU fixtures cannot exercise a driver or prove external-buffer lifetime.
+
+### 1A. Reproduce the DRM ownership baseline
+
+The [offline replay](../tests/drm_ownership/replay.py) reads pinned Git
+objects even when the checkout has moved on. It needs the fixed fork above
+and Valve `7b1e43e0d713808195b561b1544a9c37ad6ad2a0` locally. Run it
+separately from timing campaigns with Python 3, GCC and Clang with C++20,
+ASan and UBSan available. In a shared workspace take the campaign lock
+around the command. No display or GPU is required.
+
+```sh
+python3 tests/drm_ownership/replay.py > /tmp/gamescope-drm-ownership.json
+```
+
+Default success means the pinned observations reproduced. With
+`--qualify`, the same JSON accompanies exit 2 for **HOLD**. Check
+`holds` and the per-step events. The fixture extracts production decisions
+and controls the clock, layer inputs, completion, KMS responses and client
+commit selection. It compares all 28 cases and 347 steps across three builds.
+On the reference, 323 completed real composites each recorded their own
+returned sequence once. No other paint recorded a composite sequence.
+
+| Cases requiring a hold | What the replay exposed |
+|---|---|
+| `retry`, `bidir-retry` | After mode rollback, the second prepare can submit an input framebuffer while the tag describes the selected output. |
+| `no-mode`, `gen-vt`, `bidir-vt` | A paint can report Presented without submitting. The delayed case also retires repaint requests. |
+| `bidir-reject` | After atomic rejection, the next hold can display the rejected endpoint for the first time. |
+
+Two negative controls check the measurement itself. Substituting the newest
+queue sequence must fail the sequence check. Separately, applying Valve's
+idle repeat decision to the fork's VRR hybrid state would reuse the last
+real composite after the generated frame became visible. The fork itself
+leaves the generated image visible on that idle tick.
+
+**1B acceptance criteria.** Resolve the two retry mismatches first. After
+one rollback and one retry, require the selected, requested and visible
+framebuffers to agree on a matching flip. Preserve the tag, repaint carrier,
+sequence note and wait counts. Keep failed retries, direct fallback and
+the other four holds under observation. Test the candidate separately from
+this frozen replay before DRM-enabled build and native display qualification.
 
 ## 2. Establish binary cost before restructuring
 
@@ -257,6 +393,7 @@ Record one decision per change using the [review perspectives](framegen-review.m
 
 ```text
 Change and suspected cause | affected rows and control | rollback
+Fixed reference | parent | Valve tip and last qualified point | unresolved dependencies
 Source + artifact IDs | actual route and mode | workload and phase
 Metric + unit + population | A/A noise | allowed loss | useful gain
 A and B samples | paired change + interval | worst row | missing evidence
