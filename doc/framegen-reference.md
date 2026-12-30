@@ -574,6 +574,15 @@ legacy logs retain explicitly reported receipt-time comparison.
 | `dreal_drop` | Queued delayed real frames dropped in bidirectional mode: the newest frame when a source faster than the display overflows the queue, or the excess of a persistent backlog outside a scene cut. Each is logged. Not a re-prime. |
 | `reprime` | Declared pacing re-primes in the window: scene cuts, hitches, or the bidirectional delay shortening to its ring bound. |
 
+In nested Wayland bidirectional mode the host can discard an image's first
+submission after a Hold of that image has already been submitted. The first
+successful feedback observed for the source counts its original kind and
+uses its original target for deadline metrics. Later successes count toward
+`rep` with their own targets. A Hold without a matching source stays a
+repeat. This accounting leaves scheduling tags and client feedback alone.
+If callbacks arrive out of order or go missing, these samples cannot
+reconstruct the earliest physical presentation or ordered flip intervals.
+
 The first metrics window starts when feedback is first drained, even if the
 mailbox is empty. It does not start at the first client frame. Framegen's real
 identities follow compositor window commits or textures; a recorded real frame

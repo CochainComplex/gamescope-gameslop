@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 #include <vector>
 #include <dlfcn.h>
 #include "vulkan_include.h"
@@ -7283,14 +7284,19 @@ static gamescope::framegen::FixedRefreshPresentLead_t
 framegen_native_present_lead( uint64_t ulPresentMarginNs,
 	uint64_t ulVblankIntervalNs );
 
+// The publisher fills every field. Keep the drain's scratch array trivial:
+// only its nCount populated records are read, even when tracking is idle.
 struct DisplayFeedback_t
 {
-	gamescope::FramegenPresentTag_t tag = {};
-	uint64_t ulActualFlipNs = 0;
-	uint64_t ulBackendSequence = 0;
-	bool bPresented = false;
-	bool bTimestampValid = false;
+	gamescope::FramegenPresentTag_t tag;
+	uint64_t ulActualFlipNs;
+	uint64_t ulBackendSequence;
+	bool bPresented;
+	bool bTimestampValid;
+	gamescope::FramegenPresentKind_t eContentKind;
+	uint64_t ulContentTargetNs;
 };
+static_assert( std::is_trivially_default_constructible_v<DisplayFeedback_t> );
 
 // Backend callbacks are producers and the compositor thread is the sole
 // consumer. The fixed ring keeps the DRM page-flip hot path allocation-free;
@@ -7655,7 +7661,7 @@ static void framegen_metrics_add_feedback( const DisplayFeedback_t &feedback )
 	}
 	auto addKind = [&]( FramegenMetricsWindow_t &window )
 	{
-		switch ( feedback.tag.eKind )
+		switch ( feedback.eContentKind )
 		{
 			case gamescope::FramegenPresentKind_t::Real: window.real++; break;
 			case gamescope::FramegenPresentKind_t::Generated: window.generated++; break;
@@ -7668,8 +7674,8 @@ static void framegen_metrics_add_feedback( const DisplayFeedback_t &feedback )
 	addKind( g_framegenMetrics.total );
 	if ( !feedback.bTimestampValid )
 		return;
-	if ( feedback.tag.eKind == gamescope::FramegenPresentKind_t::Real
-		|| feedback.tag.eKind == gamescope::FramegenPresentKind_t::DelayedReal )
+	if ( feedback.eContentKind == gamescope::FramegenPresentKind_t::Real
+		|| feedback.eContentKind == gamescope::FramegenPresentKind_t::DelayedReal )
 	{
 		// Latency of the real frame the client actually produced, to the moment
 		// it lit up the display: a live real from when its buffer was
@@ -7677,7 +7683,7 @@ static void framegen_metrics_add_feedback( const DisplayFeedback_t &feedback )
 		// measured without the source-ready -> record wait live reals also have.
 		const FramegenSourceReadyEntry_t *pEntry =
 			framegen_metrics_find_source_ready( feedback.tag.ulRealFrameId );
-		const bool bDelayed = feedback.tag.eKind == gamescope::FramegenPresentKind_t::DelayedReal;
+		const bool bDelayed = feedback.eContentKind == gamescope::FramegenPresentKind_t::DelayedReal;
 		const uint64_t ulFromNs = pEntry == nullptr ? 0u
 			: bDelayed ? pEntry->ulRecordNs : pEntry->ulSourceReadyNs;
 		if ( ulFromNs != 0 && feedback.ulActualFlipNs > ulFromNs )
@@ -7723,13 +7729,13 @@ static void framegen_metrics_add_feedback( const DisplayFeedback_t &feedback )
 		g_framegenMetrics.total.flipIntervals.add( ulIntervalNs );
 	}
 	g_framegenMetrics.ulLastFlipNs = feedback.ulActualFlipNs;
-	if ( feedback.tag.eKind == gamescope::FramegenPresentKind_t::Real
-		|| feedback.tag.ulTargetFlipNs == 0 )
+	if ( feedback.eContentKind == gamescope::FramegenPresentKind_t::Real
+		|| feedback.ulContentTargetNs == 0 )
 		return;
 	const uint64_t ulVblankNs = framegen_display_interval_ns();
 	const gamescope::framegen::DeadlineFeedbackSample_t sample =
 		gamescope::framegen::deadline_feedback_sample(
-			feedback.ulActualFlipNs, feedback.tag.ulTargetFlipNs,
+			feedback.ulActualFlipNs, feedback.ulContentTargetNs,
 			ulVblankNs );
 	if ( !sample.valid )
 		return;
@@ -7742,7 +7748,7 @@ static void framegen_metrics_add_feedback( const DisplayFeedback_t &feedback )
 	};
 	addDeadline( g_framegenMetrics.current );
 	addDeadline( g_framegenMetrics.total );
-	if ( feedback.tag.eKind == gamescope::FramegenPresentKind_t::Generated
+	if ( feedback.eContentKind == gamescope::FramegenPresentKind_t::Generated
 		&& sample.signedErrorNs > static_cast<int64_t>( ulVblankNs / 2u ) )
 	{
 		if ( g_framegenMetrics.current.generatedLate != UINT32_MAX )
@@ -8078,7 +8084,8 @@ gamescope::FramegenPresentTag_t vulkan_framegen_take_present_tag()
 }
 
 void vulkan_framegen_publish_present_feedback( const gamescope::FramegenPresentTag_t &tag,
-	uint64_t ulActualFlipNs, uint64_t ulBackendSequence, bool bPresented, bool bTimestampValid )
+	uint64_t ulActualFlipNs, uint64_t ulBackendSequence, bool bPresented, bool bTimestampValid,
+	gamescope::FramegenPresentKind_t eContentKind, uint64_t ulContentTargetNs )
 {
 	if ( !framegen_present_tracking_enabled() )
 		return;
@@ -8098,8 +8105,17 @@ void vulkan_framegen_publish_present_feedback( const gamescope::FramegenPresentT
 		.ulBackendSequence = ulBackendSequence,
 		.bPresented = bPresented,
 		.bTimestampValid = bTimestampValid,
+		.eContentKind = eContentKind,
+		.ulContentTargetNs = ulContentTargetNs,
 	};
 	g_displayFeedbackMailbox.nCount++;
+}
+
+void vulkan_framegen_publish_present_feedback( const gamescope::FramegenPresentTag_t &tag,
+	uint64_t ulActualFlipNs, uint64_t ulBackendSequence, bool bPresented, bool bTimestampValid )
+{
+	vulkan_framegen_publish_present_feedback( tag, ulActualFlipNs, ulBackendSequence,
+		bPresented, bTimestampValid, tag.eKind, tag.ulTargetFlipNs );
 }
 
 void vulkan_framegen_drain_present_feedback()
@@ -8437,8 +8453,9 @@ struct FramegenHistory_t
 	// per opportunity. Cleared with the queue.
 	uint64_t ulBidirLastFrontOpportunityNs = 0;
 	gamescope::Rc<CVulkanTexture> bidirLastOutput;
-	// KMS holds repeat the confirmed image. A generated image shares its
-	// endpoint's id and sequence but can't prove the endpoint was shown.
+	// Source of bidirLastOutput, confirmed on KMS and selected on nested.
+	// A generated image shares its endpoint's id and sequence but can't
+	// prove the endpoint was shown.
 	uint64_t ulBidirSelectedToken = 0;
 	uint64_t ulBidirOutputRealId = 0;
 	uint64_t ulBidirOutputSeqNo = 0;
@@ -9932,7 +9949,11 @@ static void framegen_bidir_select_output( const gamescope::Rc<CVulkanTexture> &p
 	if ( GetBackend()->OwnsKMSPresentTiming() )
 		g_framegenHistory.ulBidirSelectedToken = g_framegenPresentState.pendingTag.ulPresentToken;
 	else
+	{
 		g_framegenHistory.bidirLastOutput = pImage;
+		g_framegenHistory.ulBidirOutputRealId = g_framegenPresentState.pendingTag.ulRealFrameId;
+		g_framegenHistory.ulBidirOutputSeqNo = g_framegenPresentState.pendingTag.ulCompositeSeqNo;
+	}
 }
 
 void vulkan_framegen_bidir_confirm_flip( const gamescope::FramegenPresentTag_t &tag,
@@ -10231,8 +10252,8 @@ void vulkan_framegen_discard_generated_frame( const char *reason )
 }
 
 // A flip that shows no queued entry re-shows the held image, or refreshes the
-// overlays over the frame already on screen. Neither is new content nor
-// endpoint feedback: it is counted as a repeat.
+// overlays. It gets a separate slot, never the endpoint's scheduling feedback.
+// On Wayland the host may still discard the original submission.
 static void framegen_bidir_select_hold_tag( uint64_t ulOpportunityNs, uint64_t ulRealFrameId, uint64_t ulCompositeSeqNo )
 {
 	framegen_select_present_tag( gamescope::FramegenPresentKind_t::Hold,
@@ -10254,10 +10275,10 @@ static gamescope::Rc<CVulkanTexture> framegen_bidir_take_front( const gamescope:
 
 	if ( g_framegenHistory.bidirLastOutput != nullptr )
 	{
-		const bool bConfirmed = g_framegenHistory.ulBidirOutputRealId != 0;
+		const bool bHaveSource = g_framegenHistory.ulBidirOutputRealId != 0;
 		framegen_bidir_select_hold_tag( ulOpportunityNs,
-			bConfirmed ? g_framegenHistory.ulBidirOutputRealId : g_framegenPresentState.ulCurrentRealFrameId,
-			bConfirmed ? g_framegenHistory.ulBidirOutputSeqNo : g_framegenPresentState.ulCurrentRealCompositeSeqNo );
+			bHaveSource ? g_framegenHistory.ulBidirOutputRealId : g_framegenPresentState.ulCurrentRealFrameId,
+			bHaveSource ? g_framegenHistory.ulBidirOutputSeqNo : g_framegenPresentState.ulCurrentRealCompositeSeqNo );
 		return g_framegenHistory.bidirLastOutput;
 	}
 	return pFallback;

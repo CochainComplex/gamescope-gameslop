@@ -581,6 +581,11 @@ gamescope::FramegenPresentTag_t vulkan_framegen_take_present_tag();
 // history or scheduling state.
 void vulkan_framegen_publish_present_feedback( const gamescope::FramegenPresentTag_t &tag,
 	uint64_t ulActualFlipNs, uint64_t ulBackendSequence, bool bPresented, bool bTimestampValid );
+// A host can first show a selected image on a later hold. Preserve the
+// attempt's tag for scheduling and account the observed content separately.
+void vulkan_framegen_publish_present_feedback( const gamescope::FramegenPresentTag_t &tag,
+	uint64_t ulActualFlipNs, uint64_t ulBackendSequence, bool bPresented, bool bTimestampValid,
+	gamescope::FramegenPresentKind_t eContentKind, uint64_t ulContentTargetNs );
 void vulkan_framegen_drain_present_feedback();
 bool vulkan_framegen_has_pending_generated_frame();
 // True when the pending queue front may be presented at this opportunity.

@@ -43,7 +43,8 @@ struct CWaylandBackend {
     bool IsPaused() { return false; }
     bool PollState() { ++polls; return false; }
     void OnEndFrame() {}
-    CWaylandFb *GetBlackFb() { return nullptr; }
+    CWaylandFb *black=nullptr;
+    CWaylandFb *GetBlackFb() { return black; }
     bool SupportsColorManagement() { return false; }
     bool m_bPresentationClockIdValid=true;
     uint32_t m_uPresentationClockId=CLOCK_MONOTONIC;
@@ -96,7 +97,10 @@ using IBackendFb = CWaylandFb;
 // @cpu 224-228
         assert(!g_output.outputImages.empty());
 // @cpu 230-240
-// @cpu 242-246
+// @vk 7500-7529
+// @cpu 243-244
+// @mailbox 7286-7306
+// @publish 7969-8103
 // @vk 7233-7233
 static std::set<unsigned> hostBusy;
 // @cpu 247-267
@@ -142,11 +146,15 @@ void vulkan_framegen_invalidate_history(const char *);
 // Run the actual mailbox consumer. Off-path logging, native and causal work
 // must stay unreachable under this fixed nested bidir configuration.
 uint32_t framegen_hud_level() { return 0; }
-struct { uint64_t ulNextWindowNs; } g_framegenMetrics;
+#include "metrics.hpp"
+#include "adaptation.hpp"
 // @vk 7308-7308
-void framegen_metrics_close_windows(uint64_t,bool) { std::abort(); }
-void framegen_metrics_flush_events() { std::abort(); }
-void framegen_metrics_add_feedback(const DisplayFeedback_t &) { std::abort(); }
+// @vk 7313-7320
+// @vk 7331-7384
+// @vk 7416-7426
+void framegen_metrics_close_windows(uint64_t now,bool) { assert(now<g_framegenMetrics.ulNextWindowNs); }
+void framegen_metrics_flush_events() {}
+// @metrics 7648-7753
 fg::FixedRefreshPresentLead_t framegen_native_present_lead(uint64_t,uint64_t) { std::abort(); }
 // @vk 7825-7881
 // @vk 7963-7967
@@ -280,17 +288,21 @@ struct wl_surface {
     bool root=false;
     wl_buffer *pending=nullptr;
     Feedback *request=nullptr;
+    unsigned attaches=0;
 };
 struct Submission {
     Feedback feedback;
     Tag tag;
     unsigned fb=0;
-    uint64_t pixels=0, opportunity=0;
+    uint64_t pixels=0, opportunity=0, composite=0;
+    const Submission *source=nullptr;
+    bool observed=false;
 };
 static std::deque<Submission> submitted;
 static unsigned flushes, commits, releases;
 static uint64_t lastShown=0;
 static unsigned firstAsHold, backwards, terminal;
+static unsigned wrongSource;
 Feedback *wp_presentation_feedback(int,wl_surface *s) {
     assert(s->root && !s->request);
     return s->request=&submitted.emplace_back().feedback;
@@ -300,7 +312,10 @@ void wp_presentation_feedback_add_listener(Feedback *f,const wp_presentation_fee
     f->data=data;
 }
 void wp_presentation_feedback_destroy(Feedback *f) { assert(!f->destroyed); f->destroyed=true; }
-void wl_surface_attach(wl_surface *s,wl_buffer *b,int,int) { s->pending=b; }
+void wl_surface_attach(wl_surface *s,wl_buffer *b,int,int) {
+    ++s->attaches;
+    s->pending=b;
+}
 void wl_surface_damage(auto...) {}
 void wl_surface_set_buffer_scale(auto...) {}
 void wl_surface_set_opaque_region(auto...) {}
@@ -313,9 +328,18 @@ double ConvertmHzToHz(float mHz) { return mHz/1000; }
 
 namespace gamescope {
 class CWaylandPlane;
-// @host 136-178
+// @plane context
+// @host 142-178
 void wl_surface_commit(wl_surface *s) {
-    if (!s->root) { assert(!s->pending && !s->request); return; }
+    if (!s->root) {
+        assert(!s->request);
+        if (s->pending) {
+            assert(scenario=="clip");
+            hostBusy.insert(s->pending->id);
+            s->pending=nullptr;
+        }
+        return;
+    }
     ++commits;
     if (s->request) {
         auto &x=submitted.back();
@@ -325,7 +349,8 @@ void wl_surface_commit(wl_surface *s) {
         if (s->pending) {
             x.fb=s->pending->id;
             x.pixels=imageSeq.at(x.fb);
-            hostBusy.insert(x.fb);
+            if (!backend.black || s->pending!=backend.black->GetHostBuffer())
+                hostBusy.insert(x.fb);
         }
     } else assert(!s->pending);
     s->pending=nullptr;
@@ -341,13 +366,13 @@ public:
     wl_surface surface;
     wl_surface *m_pSurface=&surface;
     bool m_pFrame=false;
-// @host 309-312
+// @plane members
     unsigned GetScale() const { return 120; }
     void CommitLibDecor(void*) { std::abort(); }
     int GetXdgToplevel() { return 0; }
     void UpdateVRRRefreshRate() { std::abort(); }
     void Commit();
-// @host 228-229
+// @plane declarations
 // @host 254-257
 };
 class CWaylandConnector {
@@ -367,13 +392,13 @@ public:
 void force_repaint();
 // @host 1360-1367
 // @host 338-343
-// @host 1564-1584
-            // SDR, no color-management objects, scale 1, no subsurface.
-            assert(m_pFrame && oState->uFractionalScale==120);
-// @host 1719-1743
+// @plane state
+            // SDR, scale 1. Omit color, viewport and subsurface positioning.
+            assert((m_pFrame || scenario=="clip") && oState->uFractionalScale==120);
+// @plane attach
 // @host 1755-1773
-// @host 1783-1814
-// @host 1903-1958
+// @plane layer
+// @plane callbacks
 #define vulkan_framegen_note_present_composite_seqno observe_note
 // @host 1115-1281
 #undef vulkan_framegen_note_present_composite_seqno
@@ -398,8 +423,9 @@ static void checkBusy() {
     for (auto fb:hostBusy) {
         auto *tex=slot(fb);
         auto *b=tex->GetBackendFb();
-        if (!b->m_bCompositorAcquired || !tex->IsInUse()) violation("premature-reuse");
-        assert(b->GetRefCount()==1+unsigned(tex->GetRefCount()!=0));
+        if (!b->m_bCompositorAcquired) violation("lost-host-pin");
+        if (!tex->IsInUse()) violation("premature-reuse");
+        if (b->GetRefCount()!=1+unsigned(tex->GetRefCount()!=0)) violation("host-pin-count");
         if (fb<500)
             assert(framegen_find_available_output_image(fb-100)!=fb-100);
     }
@@ -416,6 +442,20 @@ static void release(unsigned fb) {
 static void feedback(Submission &x,bool shown) {
     auto &f=x.feedback;
     const auto before=nudges;
+    const auto &totals=g_framegenMetrics.total;
+    auto counts=[&] {
+        return std::array{totals.real,totals.generated,totals.delayedReal,totals.repeats,
+                          totals.feedbackDiscarded};
+    };
+    auto expected=counts();
+    const auto live=totals.realSourceToFlip.n;
+    const auto stored=totals.delayedRealRecordToFlip.n;
+    const auto latency=totals.delayedRealRecordToFlip.sum;
+    const auto hits=totals.deadlineHits, deadlines=totals.deadlineCount;
+    const auto timed=shown && backend.m_bPresentationClockIdValid;
+    const bool fresh=shown && std::ranges::none_of(submitted,[&](const auto &other) {
+        return other.source==x.source && other.observed;
+    });
     assert(!f.destroyed && f.listener && f.data);
     assert(!g_displayFeedbackMailbox.nCount);
     ++terminal;
@@ -423,11 +463,14 @@ static void feedback(Submission &x,bool shown) {
         assert(x.fb && x.pixels);
         nowNs=std::max(nowNs,x.opportunity);
         auto pixels=x.pixels*2+unsigned(x.fb<500);
-        // No live overlay refresh in these traces. Compare the attached
-        // content at host presentation, even if a callback arrived late.
-        if (x.tag.eKind==Kind::Hold && pixels!=lastShown) ++firstAsHold;
-        if (pixels<lastShown) ++backwards;
-        lastShown=pixels;
+        // Check display order by host opportunity, even for reversed callbacks.
+        for (const auto &other:submitted) {
+            if (!other.observed) continue;
+            const auto prior=other.pixels*2+unsigned(other.fb<500);
+            if (other.opportunity<x.opportunity ? prior>pixels : prior<pixels) ++backwards;
+        }
+        x.observed=true;
+        lastShown=std::max(lastShown,pixels);
         f.listener->presented(f.data,&f,0,x.opportunity/1'000'000'000,x.opportunity%1'000'000'000,
                               T,0,terminal,WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
     } else {
@@ -436,10 +479,49 @@ static void feedback(Submission &x,bool shown) {
     assert(f.destroyed && nudges==before+1);
     auto &m=g_displayFeedbackMailbox;
     assert(m.nCount==1 && m.records[m.nRead].bPresented==shown);
-    assert(m.records[m.nRead].tag.ulPresentToken==x.tag.ulPresentToken);
-    assert(m.records[m.nRead].bTimestampValid==shown);
+    const auto &record=m.records[m.nRead];
+    const auto &tag=record.tag;
+    assert(tag.ulPresentToken==x.tag.ulPresentToken && tag.ulSlotId==x.tag.ulSlotId);
+    assert(tag.eKind==x.tag.eKind && tag.ulTargetFlipNs==x.tag.ulTargetFlipNs);
+    if (tag.ulRealFrameId!=x.tag.ulRealFrameId || tag.ulCompositeSeqNo!=x.tag.ulCompositeSeqNo)
+        violation("feedback-source");
+    assert(tag.ulCommitSubmitNs==x.tag.ulCommitSubmitNs);
+    assert(record.bTimestampValid==timed);
+    const auto kind=shown ? (fresh ? x.source->tag.eKind : Kind::Hold) : tag.eKind;
+    const auto deadline=fresh ? x.source->tag.ulTargetFlipNs : tag.ulTargetFlipNs;
+    if (record.eContentKind!=kind) {
+        if (kind==Kind::Hold) violation("double-credit");
+        if (kind==Kind::Generated) violation("lost-generated");
+        if (tag.eKind==Kind::Hold) violation("unshown-hold");
+        violation("lost-history");
+    }
+    if (record.ulContentTargetNs!=deadline) violation("wrong-target");
     vulkan_framegen_drain_present_feedback();
     assert(!m.nCount);
+    // Measure the actual counters. Reordered events can only establish
+    // first observed success, not the earliest physical presentation time.
+    if (metrics && fresh && totals.repeats>expected[3]) {
+        ++firstAsHold;
+        ++expected[3];
+    } else if (metrics) {
+        ++expected[shown?unsigned(kind):4];
+    }
+    if (counts()!=expected) violation("wrong-presentation-kind");
+    assert(totals.realSourceToFlip.n==live+unsigned(metrics && timed && kind==Kind::Real));
+    if (metrics && timed && kind==Kind::DelayedReal && !firstAsHold) {
+        const auto paint=std::ranges::find(submitted,x.source->pixels,&Submission::composite);
+        assert(paint!=submitted.end());
+        const auto elapsed=x.opportunity-paint->tag.ulCommitSubmitNs;
+        assert(totals.delayedRealRecordToFlip.n==stored+1);
+        assert(std::abs(totals.delayedRealRecordToFlip.sum-latency-elapsed/1e6)<1e-6);
+    } else if (!firstAsHold) assert(totals.delayedRealRecordToFlip.n==stored);
+    if (metrics && timed && kind!=Kind::Real) {
+        const auto sample=fg::deadline_feedback_sample(x.opportunity,deadline,T);
+        if (totals.deadlineCount!=deadlines+1 || totals.deadlineHits!=hits+sample.hit)
+            violation("missed-endpoint");
+    } else {
+        assert(totals.deadlineCount==deadlines);
+    }
     std::printf("result=%s token=%lu after_step=%u shown_after=%lu\n",
                 shown?"presented":"discarded",x.tag.ulPresentToken,tick,lastShown);
     checkBusy();
@@ -448,11 +530,12 @@ static void finish(Submission &x,bool shown=true) {
     feedback(x,shown);
     release(x.fb);
 }
-static Submission &paint(uint64_t at,bool real=true) {
+static Submission &paint(uint64_t at,bool real=true,bool overlay=false) {
     advance(at);
     ++tick;
     checkBusy();
-    if (real) {
+    if (overlay) hasRepaint=true;
+    else if (real) {
         ++clientId;
         if (clientId!=2) base=texture(10+clientId);
         auto c=enqueue(clientId);
@@ -479,6 +562,10 @@ static Submission &paint(uint64_t at,bool real=true) {
     checkClients(clientId);
     checkBusy();
     auto &x=submitted.back();
+    x.composite=submitSeq;
+    x.source=overlay ? submitted[previous-1].source : &*std::ranges::find_if(submitted,[&](const auto &s) {
+        return s.pixels==x.pixels && s.fb==x.fb;
+    });
     assert(x.tag.ulPresentToken==commits && x.tag.ulCommitSubmitNs==nowNs);
     if (!x.fb) {
         assert(display.m_Planes[0].m_bUnmappedAwaitingConfigure && compositeId);
@@ -492,6 +579,14 @@ static Submission &paint(uint64_t at,bool real=true) {
         } else assert(lastReport.presented==seq && !work);
     }
     if (x.tag.eKind==Kind::Real) assert(x.fb==compositeId && x.pixels==submitSeq);
+    if (overlay) {
+        assert(x.tag.eKind==Kind::Hold && x.tag.ulCompositeSeqNo==submitSeq && x.pixels==submitSeq);
+        assert(x.tag.ulRealFrameId==submitted[previous-1].tag.ulRealFrameId);
+    } else if (x.tag.eKind==Kind::Hold) {
+        const auto &source=*x.source;
+        if (x.tag.ulRealFrameId!=source.tag.ulRealFrameId ||
+            x.tag.ulCompositeSeqNo!=source.tag.ulCompositeSeqNo) ++wrongSource;
+    }
     std::printf("step=%u client=%u seq=%lu token=%lu kind=%s fb=%u pixels=%lu tag_seq=%lu "
                 "shown_before=%lu owner=%u pending=%zu waits=%zu busy=%zu delivered=%zu "
                 "real_id=%lu opportunity=%lu submit_ns=%lu work=%lu completed=%lu\n",
@@ -530,6 +625,18 @@ static void clientTrace() {
 }
 
 static unsigned retained=0;
+static void checkSkipped(unsigned fb) {
+    auto *tex=slot(fb);
+    auto *b=tex->GetBackendFb();
+    assert(!hostBusy.contains(fb) && !tex->GetRefCount());
+    retained=b->m_bCompositorAcquired;
+    assert(b->GetRefCount()==retained && tex->IsInUse()==bool(retained));
+    assert((framegen_find_available_output_image(fb-100)==fb-100)==!retained);
+    std::printf("step=%u unattached=%u retained=%u\n",++tick,fb,retained);
+    // Test cleanup only, after recording any leaked pin from a broken build.
+    if (retained) b->OnCompositorRelease();
+}
+
 static void remapTrace() {
     finish(paint(target));
     auto &root=display.m_Planes[0];
@@ -544,10 +651,10 @@ static void remapTrace() {
     assert(root.m_bUnmappedAwaitingConfigure && commits==2 && submitted.size()==1);
     std::printf("step=%u unmap=1 attached=0\n",++tick);
     display.SetVisible(true);
+    const auto attaches=root.surface.attaches;
     auto &skipped=paint(target+T);
-    assert(!skipped.fb && hostBusy.empty());
+    assert(!skipped.fb && hostBusy.empty() && root.surface.attaches==attaches);
     const unsigned fb=compositeId;
-    auto *b=slot(fb)->GetBackendFb();
     // Complete configure, then replace the skipped image with another real.
     root.m_bUnmappedAwaitingConfigure=false;
     gamescope::force_repaint();
@@ -556,11 +663,73 @@ static void remapTrace() {
     feedback(skipped,false);
     finish(replacement);
     reset();
-    retained=b->m_bCompositorAcquired;
-    assert(!slot(fb)->GetRefCount() && slot(fb)->IsInUse()==bool(retained));
-    std::printf("step=%u unattached=%u retained=%u\n",++tick,fb,retained);
-    // Test cleanup only. Never synthesize a host release for an unattached FB.
-    if (retained) b->OnCompositorRelease();
+    checkSkipped(fb);
+}
+
+// Exercise the direct connector with framegen and present tracking off.
+// Drop the source layer before inspecting the independent host reference.
+static void direct(unsigned fb,unsigned expectedRoot,int offset=0) {
+    advance(target+T);
+    FrameInfo_t frame;
+    auto *layer=frame.layers.push();
+    layer->tex=slot(fb);
+    layer->offset.x=offset;
+    imageSeq[fb]=1;
+    const auto previous=submitted.size();
+    const auto &root=display.m_Planes[0].surface;
+    const auto attaches=root.attaches;
+    const int result=display.Present(&frame,false);
+    assert(result==0 && root.attaches==attaches+unsigned(expectedRoot!=0));
+    layer->tex=nullptr;
+    checkBusy();
+    assert(submitted.size()==previous+1 && submitted.back().fb==expectedRoot);
+    auto &f=submitted.back().feedback;
+    f.listener->discarded(f.data,&f);
+    ++terminal;
+    assert(f.destroyed && !g_displayFeedbackMailbox.nCount);
+    std::printf("step=%u root=%u source=%u refs=%u\n",++tick,submitted.back().fb,fb,
+                slot(fb)->GetBackendFb()->GetRefCount());
+    checkBusy();
+}
+
+static void reattachTrace() {
+    enabled=false;
+    const unsigned fb=100;
+    direct(fb,fb);
+    direct(fb,fb);
+    display.SetVisible(false);
+    FrameInfo_t hidden;
+    const int result=display.Present(&hidden,false);
+    assert(result==0 && display.m_Planes[0].m_bUnmappedAwaitingConfigure);
+    display.SetVisible(true);
+    direct(fb,0);
+    reset();
+    assert(!slot(fb)->GetRefCount());
+    release(fb);
+    assert(!slot(fb)->IsInUse());
+    display.m_Planes[0].m_bUnmappedAwaitingConfigure=false;
+    direct(fb,fb);
+    release(fb);
+    assert(!slot(fb)->IsInUse() && commits==5 && waits.empty());
+}
+
+static void clipTrace() {
+    // A subplane at the right edge clips away. One pixel inside still attaches.
+    enabled=false;
+    Rc<CWaylandFb> black=new CWaylandFb(99);
+    backend.black=black.get();
+    imageSeq[99]=1;
+    const auto &plane=display.m_Planes[1];
+    direct(100,99,-g_nOutputWidth);
+    assert(!plane.m_oCurrentPlaneState && hostBusy.empty());
+    checkSkipped(100);
+    direct(101,99,1-g_nOutputWidth);
+    assert(plane.m_oCurrentPlaneState && plane.m_oCurrentPlaneState->nDstWidth==1);
+    release(101);
+    assert(!slot(101)->IsInUse() && commits==2 && waits.empty());
+    black->Wayland_Buffer_Release(black->GetHostBuffer());
+    assert(!black->m_bCompositorAcquired && black->GetRefCount()==1);
+    backend.black=nullptr;
 }
 
 static void delayedTrace() {
@@ -582,6 +751,18 @@ static void delayedTrace() {
     completed=generation;
     auto &g=paint(first-T,false);
     assert(g.tag.eKind==Kind::Generated && g.fb>=500);
+    if (scenario=="generated-first" || scenario=="generated-repeat") {
+        finish(g,scenario=="generated-repeat");
+        auto &held=paint(target+T/4);
+        assert(held.tag.eKind==Kind::Hold && held.fb==g.fb);
+        finish(held);
+        completed=generation;
+        auto &end=paint(first,false);
+        assert(end.tag.eKind==Kind::DelayedReal && end.tag.ulRealFrameId==g.tag.ulRealFrameId);
+        assert(end.tag.ulCompositeSeqNo==g.tag.ulCompositeSeqNo && end.fb!=g.fb);
+        finish(end);
+        return;
+    }
     if (scenario=="generated") {
         feedback(g,false);
         auto &end=paint(first,false);
@@ -598,6 +779,18 @@ static void delayedTrace() {
     assert(a.tag.eKind==Kind::DelayedReal && identity(a.fb)>lastShown);
     assert(a.tag.ulCompositeSeqNo==g.tag.ulCompositeSeqNo && a.fb!=g.fb);
     completed=generation;
+    if (scenario=="reset-reuse" || scenario=="reset-discard") {
+        release(a.fb);
+        reset();
+        g_output.nOutImage=a.fb-100;
+        auto &recovery=paint(first+T);
+        assert(recovery.fb==a.fb && recovery.pixels!=a.pixels && recovery.tag.eKind==Kind::Real);
+        finish(recovery);
+        feedback(a,scenario=="reset-reuse");
+        assert(id(h.bidirLastOutput)==recovery.fb);
+        finish(paint(first+2*T,true,true));
+        return;
+    }
     if (scenario=="reset") {
         reset();
         assert(!h.bidirLastOutput && h.pending.empty() && slot(a.fb)->IsInUse());
@@ -621,13 +814,16 @@ static void delayedTrace() {
         return;
     }
     if (scenario=="present" || scenario=="consume-present") finish(a);
-    if (scenario=="discard" || scenario=="consume-discard") finish(a,false);
+    if (scenario=="discard" || scenario=="consume-discard" || scenario=="metrics-off" ||
+        scenario=="untimed") finish(a,false);
     if (scenario=="release-first") {
         release(a.fb);
         feedback(a,false);
     }
     auto &repeat=paint(first+T);
     assert(repeat.tag.eKind==Kind::Hold);
+    assert(repeat.fb==a.fb && repeat.tag.ulSlotId!=a.tag.ulSlotId &&
+           repeat.tag.ulTargetFlipNs!=a.tag.ulTargetFlipNs);
     if (scenario=="no-feedback") {
         // No callback throughout this window. Unknown is not a discard.
         assert(!a.feedback.destroyed && !repeat.feedback.destroyed);
@@ -641,11 +837,31 @@ static void delayedTrace() {
         assert(!h.bidirLastOutput);
         return;
     }
-    if (scenario=="late-present" || scenario=="late-discard" || scenario=="silent") {
-        feedback(a,scenario=="late-present");
-        if (repeat.fb!=a.fb) release(a.fb);
+    if (scenario.starts_with("reverse-")) {
+        // The successor is confirmed while the original is still unknown.
+        finish(repeat);
+        assert(!a.feedback.destroyed);
+        feedback(a,scenario=="reverse-present");
+    } else if (scenario=="mailbox") {
+        // Evict the original confirmation before the renderer drains.
+        auto &f=a.feedback;
+        f.listener->presented(f.data,&f,0,a.opportunity/1'000'000'000,a.opportunity%1'000'000'000,
+                              T,0,++terminal,WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
+        assert(f.destroyed);
+        for (size_t i=0;i<k_nDisplayFeedbackMailboxCapacity;++i)
+            vulkan_framegen_publish_present_feedback({},0,0,false,false);
+        vulkan_framegen_drain_present_feedback();
+        assert(!g_framegenMetrics.total.delayedReal);
+        a.observed=true;
+        lastShown=identity(a.fb);
+        finish(repeat);
+    } else {
+        if (scenario=="late-present" || scenario=="late-discard" || scenario=="silent")
+            feedback(a,scenario=="late-present");
+        if (scenario=="untimed") backend.m_bPresentationClockIdValid=false;
+        finish(repeat);
+        backend.m_bPresentationClockIdValid=true;
     }
-    finish(repeat);
     auto &end=paint(next,false);
     assert(end.tag.eKind==Kind::DelayedReal && end.fb==endpoint);
     finish(end);
@@ -654,6 +870,7 @@ static void delayedTrace() {
 int main(int argc,char **argv) {
     assert(argc==2);
     scenario=argv[1];
+    metrics=scenario!="reattach" && scenario!="clip" && scenario!="metrics-off";
     bidir=true;
     hybrid=false;
     assert(vulkan_framegen_bidir_active() && !GetBackend()->OwnsKMSPresentTiming());
@@ -662,8 +879,25 @@ int main(int argc,char **argv) {
         g_output.outputImages.emplace_back(new CVulkanTexture(100+i));
     for (int i=0;i<2*g_nFramegenMultiplier;++i)
         g_output.framegenOutputImages.emplace_back(new CVulkanTexture(500+i));
-    if (scenario=="clients") clientTrace();
+    if (scenario=="overlay-reverse") {
+        auto &original=paint(target);
+        finish(paint(target+T,true,true));
+        finish(original);
+        finish(paint(target+T,true,true));
+    } else if (scenario=="unmatched") {
+        // No source on this plane. Preserve the submitted role rather
+        // than attributing another surface's pixels to a fresh real.
+        finish(paint(target));
+        display.m_Planes[0].m_pLastSource=nullptr;
+        finish(paint(target+T,true,true));
+    } else if (scenario.starts_with("overlay")) {
+        finish(paint(target),scenario=="overlay");
+        finish(paint(target+T,true,true));
+        finish(paint(target+T,true,true));
+    } else if (scenario=="clients") clientTrace();
     else if (scenario=="remap") remapTrace();
+    else if (scenario=="reattach") reattachTrace();
+    else if (scenario=="clip") clipTrace();
     else delayedTrace();
     if (scenario!="clients") checkClients(clientId);
     assert(hostBusy.empty() && terminal==submitted.size() && !locked);
@@ -673,10 +907,14 @@ int main(int argc,char **argv) {
     assert(!g_framegenHistory.genReadSeqNo);
     g_framegenHistory={}; g_output={}; base=nullptr;
     assert(!FbLifetime::live && std::ranges::count(alive,true)==0);
+    const auto &stats=g_framegenMetrics.total;
     std::printf("case=%s steps=%u first_as_hold=%u retained=%u backwards=%u waits=%zu commits=%u "
                 "releases=%u feedback=%u generated=%lu polls=%u repeats=%u too_slow=%u "
-                "serials=%zu presented=%zu callbacks=%zu failure=%s\n",
+                "real=%lu gen=%lu dreal=%lu rep=%lu fbdisc=%lu latency_samples=%lu deadlines=%lu hits=%lu "
+                "serials=%zu presented=%zu callbacks=%zu wrong_source=%u failure=%s\n",
                 argv[1],tick,firstAsHold,retained,backwards,waits.size(),commits,releases,terminal,
-                generation-700,polls,repeats,tooSlow,serials.size(),sent.size(),callbacks.size(),
-                firstAsHold?"unshown-hold":retained?"unattached-pin":"none");
+                generation-700,polls,repeats,tooSlow,stats.real,stats.generated,stats.delayedReal,stats.repeats,
+                stats.feedbackDiscarded,stats.delayedRealRecordToFlip.n,stats.deadlineCount,stats.deadlineHits,
+                serials.size(),sent.size(),callbacks.size(),
+                wrongSource,firstAsHold?"unshown-hold":wrongSource?"wrong-source":retained?"unattached-pin":"none");
 }

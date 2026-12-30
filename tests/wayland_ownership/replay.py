@@ -16,7 +16,26 @@ import replay as drm
 FILES = dict(drm.FILES, host='src/Backends/WaylandBackend.cpp', fb='src/backend.cpp')
 CASES = ('present', 'discard', 'late-present', 'late-discard', 'release-first',
          'no-feedback', 'consume-present', 'consume-discard', 'silent',
-         'generated', 'reset', 'reset-late', 'clients', 'remap')
+         'generated', 'reset', 'reset-late', 'clients', 'remap', 'reattach', 'clip',
+         'overlay', 'overlay-discard', 'untimed', 'metrics-off', 'reverse-present',
+         'reverse-discard', 'reset-reuse', 'reset-discard', 'mailbox', 'overlay-reverse',
+         'generated-first', 'generated-repeat', 'unmatched')
+
+# Live plane methods, excluding the existing color/viewport fixture gap.
+# Match both revisions of the optional-state overload by its type prefix.
+PLANE = {
+    'context': ('    struct WaylandPresentationFeedbackCtx', '    struct WaylandPlaneState'),
+    'members': ('        bool m_bNeedsDecorCommit = ', '        uint32_t m_uFractionalScale = '),
+    'callbacks': ('    void CWaylandPlane::Wayland_PresentationFeedback_SyncOutput(',
+                  '    void CWaylandPlane::Wayland_FrogColorManagedSurface_PreferredMetadata('),
+    'declarations': ('        void Present( std::optional<WaylandPlaneState>', '        void CommitLibDecor('),
+    'state': ('    void CWaylandPlane::Present( std::optional<WaylandPlaneState>',
+              '            if ( m_pWPColorManagedSurface )'),
+    'attach': ('            if ( m_pFrame && m_bUnmappedAwaitingConfigure )',
+               '    void CWaylandPlane::CommitLibDecor('),
+    'layer': ('    void CWaylandPlane::Present( const FrameInfo_t::Layer_t',
+              '    void CWaylandPlane::UpdateVRRRefreshRate('),
+}
 
 
 def materialize(tmp):
@@ -34,28 +53,41 @@ def materialize(tmp):
                                         drm.FORK + ':' + path], cwd=drm.ROOT)
         manifest[path] = dict(sha256=sha256(live[name]).hexdigest(), ranges=[])
     for path in ['src/rc.h', *('src/framegen/' + h + '.hpp'
-                               for h in ('deadline', 'scheduling', 'temporal', 'policy', 'types'))]:
+                               for h in ('deadline', 'scheduling', 'temporal', 'policy', 'types',
+                                         'metrics', 'adaptation'))]:
         data = (drm.ROOT / path).read_bytes()
         manifest[path] = dict(sha256=sha256(data).hexdigest())
         (tmp / Path(path).name).write_bytes(data)
 
+    def emit(name, lines, start, stop):
+        manifest[FILES[name]]['ranges'].append([start, stop])
+        return f'#line {start} "{FILES[name]}"\n' + ''.join(lines[start-1:stop])
+
+    def plane(match):
+        lines = live['host'].decode().splitlines(keepends=True)
+        begin, end = PLANE[match[1]]
+        declaration, = (line for line in lines if line.startswith(begin))
+        return emit('host', lines, *drm.live_range(lines, declaration, end))
+
     def fragment(match):
         key, first, last = match.groups()
-        name = drm.LIVE[key][0] if key in drm.LIVE else key
+        name = boundaries[key][0] if key in boundaries else key
         old = frozen[name].decode().splitlines(keepends=True)
         lines = live[name].decode().splitlines(keepends=True)
         start, stop = int(first), int(last)
-        if key in drm.LIVE:
-            start, stop = drm.live_range(lines, old[start-1], drm.LIVE[key][1])
+        if key in boundaries:
+            start, stop = drm.live_range(lines, old[start-1], boundaries[key][1])
         elif lines[start-1:stop] != old[start-1:stop]:
             block = ''.join(old[start-1:stop])
             if live[name].count(block.encode()) != 1:
                 raise ValueError('review changed production slice: ' + match.group())
             start = live[name].split(block.encode(), 1)[0].count(b'\n') + 1
             stop = start + len(block.splitlines()) - 1
-        manifest[FILES[name]]['ranges'].append([start, stop])
-        return f'#line {start} "{FILES[name]}"\n' + ''.join(lines[start-1:stop])
+        return emit(name, lines, start, stop)
 
+    boundaries = dict(drm.LIVE, metrics=('vk', 'static void framegen_metrics_shutdown('),
+                      mailbox=('vk', 'static constexpr uint64_t k_ulFramegenMetricsWindowNs'),
+                      publish=('vk', 'void vulkan_framegen_drain_present_feedback('))
     cpu = drm.TEMPLATE.read_bytes()
     if sha256(cpu).hexdigest() != '9d96de1aedd66ca52c636be88afab414a4850463a03bc3f09cfe73b00838d418':
         raise ValueError('review shared CPU fixture ranges after 1D changes')
@@ -63,11 +95,30 @@ def materialize(tmp):
     template = (HERE / 'fixture.cpp.in').read_text()
     source = re.sub(r'^// @cpu (\d+)-(\d+)\n',
                     lambda m: ''.join(shared[int(m[1])-1:int(m[2])]), template, flags=re.M)
+    source = re.sub(r'^// @plane (\w+)\n', plane, source, flags=re.M)
     source = re.sub(r'^// @(\w+) (\d+)-(\d+)\n', fragment, source, flags=re.M)
     if '// @' in source:
         raise ValueError('incomplete replay source')
     (tmp / 'fixture.cpp').write_text(source)
     return manifest
+
+
+def check_matched_work(cases):
+    """Compare host work for the same opportunities and completion inputs."""
+    def counts(name):
+        summary = cases[name]['summary']
+        return {key: int(summary[key]) for key in ('steps', 'commits', 'waits', 'generated', 'polls')}
+
+    for control, variants in (('present', ['discard', 'release-first']),
+                              ('late-present', ['late-discard', 'silent', 'reverse-present',
+                                                'reverse-discard', 'untimed', 'mailbox', 'metrics-off']),
+                              ('generated-first', ['generated-repeat']),
+                              ('consume-present', ['consume-discard'])):
+        expected = counts(control)
+        for variant in variants:
+            actual = counts(variant)
+            if actual != expected:
+                raise RuntimeError(f'{control} vs {variant}: {expected} != {actual}')
 
 
 def run(tmp, compiler, flags):
@@ -77,23 +128,36 @@ def run(tmp, compiler, flags):
     for case in CASES:
         output = sp.check_output(['./nested', case], cwd=tmp, text=True, timeout=10)
         result[case] = drm.parse_trace(case, output)
-    for control, variants in (('present', ['discard', 'release-first']),
-                              ('late-present', ['late-discard', 'silent']),
-                              ('consume-present', ['consume-discard'])):
-        for variant in variants:
-            for key in ('steps', 'commits', 'waits', 'generated', 'polls'):
-                if result[variant]['summary'][key] != result[control]['summary'][key]:
-                    raise RuntimeError(f'{control} vs {variant}: changed {key}')
+    check_matched_work(result)
     return result
 
 
 def check_controls(tmp):
     """Each deliberately broken production slice must hit its own oracle."""
     source = (tmp / 'fixture.cpp').read_text()
+    # Model compensating for a skipped attachment by dropping an older host pin.
+    layer_tail = '        }\n        else\n        {\n            Present( std::nullopt );'
+    drop_pin = '            if ( m_bUnmappedAwaitingConfigure ) pWaylandFb->OnCompositorRelease();\n'
     controls = [
         ('clients', 'if ( w->commit_queue[ i ]->done )', 'if ( true )', 'client-count'),
         ('clients', 'std::exchange( timing.serial, std::nullopt )', 'timing.serial', 'duplicate-serial'),
         ('generated', 'm_pBackendFb && m_pBackendFb->GetRefCount() != 0', 'false', 'premature-reuse'),
+        ('reattach', layer_tail, drop_pin + layer_tail, 'lost-host-pin'),
+        ('reattach', 'if ( !m_bCompositorAcquired )\n        {\n            m_bCompositorAcquired = true;',
+         '{\n            m_bCompositorAcquired = true;', 'host-pin-count'),
+        ('late-discard', 'FramegenPresentKind_t::Hold : source.tag.eKind',
+         'FramegenPresentKind_t::Hold : tag.eKind', 'unshown-hold'),
+        ('late-present', 'std::exchange( source.bPresented, true )', 'false', 'double-credit'),
+        ('generated-first', 'FramegenPresentKind_t::Hold : source.tag.eKind',
+         'FramegenPresentKind_t::Hold : tag.eKind', 'lost-generated'),
+        ('discard', 'feedback.ulActualFlipNs, feedback.ulContentTargetNs,',
+         'feedback.ulActualFlipNs, feedback.tag.ulTargetFlipNs,', 'missed-endpoint'),
+        ('present', 'g_displayFeedbackMailbox.nCount++;',
+         'g_displayFeedbackMailbox.records[nWrite].tag.ulRealFrameId++;\n'
+         '\tg_displayFeedbackMailbox.nCount++;', 'feedback-source'),
+        ('reset-discard', 'vulkan_framegen_publish_present_feedback( pFeedbackCtx->tag, 0,',
+         'pFeedbackCtx->pPlane->m_pLastSource->bPresented = false;\n'
+         '        vulkan_framegen_publish_present_feedback( pFeedbackCtx->tag, 0,', 'double-credit'),
     ]
     for case, before, after, reason in controls:
         if source.count(before) != 1:

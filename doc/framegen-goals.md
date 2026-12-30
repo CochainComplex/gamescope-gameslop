@@ -35,15 +35,13 @@ necessary hot-path complexity when a split would obscure ordering or add work.
 
 ## Next checkpoints after the ownership replay
 
-These are proposed in dependency order. [1D passed offline](#1d-repeat-only-a-confirmed-drm-image).
-[1E reproduced two Wayland failures](#1e-nested-wayland-ownership). Resolve
-them separately before promotion. Native presentation, hardware timing and
-migration remain open.
+[1D](#1d-repeat-only-a-confirmed-drm-image),
+[1E.1](#1e1-wayland-attachment-lifetime) and
+[1E.2](#1e2-wayland-repeats) passed offline. The next checkpoint is 1F.
+Native presentation, hardware timing and migration remain open.
 
 | Checkpoint | Evidence needed to advance |
 |---|---|
-| **1E.1. Wayland attachment lifetime** | Reduce retained pins for skipped attachments from one to zero. Exercise remap, replacement and reattachment while an older host use is outstanding. Keep its pin until aggregate release. |
-| **1E.2. Wayland repeats** | Reduce first presentations tagged Hold from five to zero. Preserve source identity and forward order through delayed, missing and discarded feedback, including reset and recovery. Keep the 1E.1 and DRM controls green. |
 | **1F. Reconcile parallel work** | Refresh the [inventory](#keep-the-fork-reproducible) against current development, including dirty inputs. Account for every candidate and identify its owner, dependencies and rollback point. Require zero unresolved prerequisites for each proposed port. |
 | **2A. Binary comparison** | Apply the [binary checks](#2-establish-binary-cost-before-restructuring) to matched release builds. Explain every interface, hot-path or shader difference before accepting a structural change. |
 | **2B. First isolated Valve candidate** | Evaluate `ff9f6118f` alone. Verify both NIS precision variants rebuild when the shared body changes. Compare both compiled modules, validate all 34 control shader payloads and run the offline suite. Keep HDR changes separate. |
@@ -376,7 +374,7 @@ python3 -B tests/wayland_ownership/replay.py --qualify
 python3 tests/drm_ownership/replay.py --candidate --qualify
 ```
 
-**Offline 1E is HOLD** (exit 2). All three builds agreed across 14 cases
+**The original 1E replay returned HOLD** (exit 2). All three builds agreed across 14 cases
 and 685 steps. In output-space Motion Checked ×2, the nested renderer saves
 the selected image before the host reports presentation. In `late-discard`
 the host discards delayed real token 55 after the next commit. Token 56
@@ -405,6 +403,60 @@ separate. Recheck these boundaries when adapting Valve's Wayland thread.
 The host, configure event, client completion and GPU completion are
 controlled inputs. Live protocol timing, shutdown races, overlays and
 physical presentation still require separate evidence.
+
+### 1E.1. Wayland attachment lifetime
+
+**Passed offline.** The layer keeps the framebuffer alive during
+`CWaylandPlane::Present`. Acquire the host reference immediately before
+attaching the buffer, after clipping and the configure check. A skip leaves
+the previous reference count alone. Only `wl_buffer.release` ends an
+outstanding use. The backend retains its own black backing.
+
+Run the 1E commands above. In the Wayland JSON, require `failure=none` and
+`retained=0` for `remap`, `clip` and `reattach`. Before 1E.2 the combined
+check exited 2 for five `unshown-hold` cases.
+
+- In `remap`, the retained pin after replacement and reset fell from one
+  to zero. With framegen off, a fully clipped subplane also went from one
+  to zero. A one-pixel strip still attached.
+- Two attachments and a skipped reattachment of the same busy buffer
+  kept one reference through reset. One host release cleared it. The next
+  attachment acquired one new reference.
+- Across 16 cases and 692 steps, only the pin observations and corresponding
+  failure labels changed. Both builds made 690 root commits, 690 polls,
+  659 composite waits and 23 generation submissions. The strict 1D replay
+  matched all 50 cases and 1,059 steps. These are work counts. Live Wayland
+  pacing and release timing still need measurement.
+
+### 1E.2. Wayland repeats
+
+**Passed offline.** Run both 1E commands above and require exit 0. Check
+the image attached at each host commit independently of its submission tag.
+A Hold can be submitted before the original outcome is known. Keep the
+selected image and its source ID and sequence together. Switching back to
+an older image could play backwards if the original succeeds.
+
+On the plane, matching Holds refer to the original feedback context without
+keeping a buffer alive. Credit the first observed success once, using the
+source kind and original deadline. Later successes count as repeats with
+their own deadlines. Preserve each attempt's tag for scheduling. A discard
+doesn't consume the source credit. An unmatched Hold stays a Hold.
+
+- Across the original 16 traces, 33 incorrect source tags fell to zero.
+  Correcting identity alone left all five first appearances counted as
+  Holds. With feedback accounting, that count fell to zero too. Work stayed
+  at 690 root commits, 690 polls, 659 composite waits and 23 generation
+  submissions, with matching counts per trace.
+- `late-present` and `late-discard` agree through submission 56. Both count
+  two delayed real frames. Discarding 55 costs one repeat and exposes the
+  missed original deadline. Neither path retries or waits for the outcome.
+- All 29 cases and 1,214 steps passed, including reverse callbacks, missing
+  feedback, generated frames, reset and the 1E.1 controls. All 11 negative
+  controls failed as intended. The 1D control matched all 1,059 steps.
+
+First observed success cannot establish the earliest physical presentation
+under missing or reordered callbacks. Qualify live intervals, latency and
+the cost of feedback bookkeeping separately.
 
 ## 2. Establish binary cost before restructuring
 

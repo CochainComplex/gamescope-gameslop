@@ -15,6 +15,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <csignal>
 #include <time.h>
 #include <sys/mman.h>
@@ -137,6 +138,48 @@ namespace gamescope
     {
         CWaylandPlane *pPlane;
         FramegenPresentTag_t tag;
+
+        // Contiguous holds share the original request's outcome, even after
+        // the plane moves on. No buffer reference or separate allocation.
+        Rc<WaylandPresentationFeedbackCtx> pSource;
+        bool bPresented = false;
+
+        // The request owns one reference until its terminal callback. Present
+        // and both listeners run on the compositor's default Wayland queue.
+        uint32_t nRefs = 1;
+        void IncRef() { ++nRefs; }
+        void DecRef()
+        {
+            if ( !--nRefs )
+                delete this;
+        }
+
+        void TrackSource( Rc<WaylandPresentationFeedbackCtx> &pLast )
+        {
+            if ( !tag.ulPresentToken )
+                pLast = nullptr;
+            else if ( tag.eKind != FramegenPresentKind_t::Hold )
+                pLast = this;
+            // An overlay can re-composite the same real base. A generated
+            // frame can share that base's ID, but only its exact image holds.
+            else if ( pLast && pLast->tag.ulRealFrameId == tag.ulRealFrameId
+                && ( pLast->tag.eKind != FramegenPresentKind_t::Generated
+                    || pLast->tag.ulCompositeSeqNo == tag.ulCompositeSeqNo ) )
+                pSource = pLast;
+            else
+                pLast = nullptr; // No correlated source on this plane. Keep the submitted role.
+        }
+
+        void Presented( uint64_t ulTime, uint64_t ulSequence, bool bTimestampValid )
+        {
+            // Count once at the first positive observation, before the lossy
+            // timing mailbox. Earlier requests may still be unresolved.
+            auto &source = pSource ? *pSource : *this;
+            const bool bRepeat = std::exchange( source.bPresented, true );
+            vulkan_framegen_publish_present_feedback( tag, ulTime, ulSequence, true, bTimestampValid,
+                bRepeat ? FramegenPresentKind_t::Hold : source.tag.eKind,
+                bRepeat ? tag.ulTargetFlipNs : source.tag.ulTargetFlipNs );
+        }
     };
 
     struct WaylandPlaneState
@@ -225,7 +268,7 @@ namespace gamescope
 
         uint32_t GetScale() const;
 
-        void Present( std::optional<WaylandPlaneState> oState );
+        void Present( std::optional<WaylandPlaneState> oState, CWaylandFb *pLayerFb = nullptr );
         void Present( const FrameInfo_t::Layer_t *pLayer );
 
         void CommitLibDecor( libdecor_configuration *pConfiguration );
@@ -310,6 +353,7 @@ namespace gamescope
         bool m_bUnmappedAwaitingConfigure = false;
         bool m_bToplevelStateReset = false;
         bool m_bHasAttachedBuffer = false;
+        Rc<WaylandPresentationFeedbackCtx> m_pLastSource;
         uint32_t m_uFractionalScale = 120;
         bool m_bHasRecievedScale = false;
 
@@ -1561,7 +1605,7 @@ namespace gamescope
         return m_uFractionalScale;
     }
 
-    void CWaylandPlane::Present( std::optional<WaylandPlaneState> oState )
+    void CWaylandPlane::Present( std::optional<WaylandPlaneState> oState, CWaylandFb *pLayerFb )
     {
         {
             std::unique_lock lock( m_PlaneStateLock );
@@ -1580,6 +1624,7 @@ namespace gamescope
                     .tag = vulkan_framegen_take_present_tag(),
                 };
                 pFeedbackCtx->tag.ulCommitSubmitNs = get_time_in_nanos();
+                pFeedbackCtx->TrackSource( m_pLastSource );
                 wp_presentation_feedback_add_listener( pFeedback, &s_PresentationFeedbackListener, pFeedbackCtx );
             }
 
@@ -1721,6 +1766,11 @@ namespace gamescope
 
             m_bHasAttachedBuffer = true;
 
+            // Only a real attach earns a host pin. A skip must also leave any
+            // earlier use pinned until release. The backend owns the black backing.
+            if ( pLayerFb )
+                pLayerFb->OnCompositorAcquire();
+
             wl_surface_attach( m_pSurface, oState->pBuffer, 0, 0 );
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
             wl_surface_set_opaque_region( m_pSurface, oState->bOpaque ? m_pBackend->GetFullRegion() : nullptr );
@@ -1787,8 +1837,6 @@ namespace gamescope
 
         if ( pBuffer )
         {
-            pWaylandFb->OnCompositorAcquire();
-
             Present(
                 ClipPlane( WaylandPlaneState
                 {
@@ -1805,7 +1853,7 @@ namespace gamescope
                     .pHDRMetadata = pLayer->hdr_metadata_blob,
                     .bOpaque     = pLayer->zpos == g_zposBase,
                     .uFractionalScale = GetScale(),
-                } ) );
+                } ), pWaylandFb );
         }
         else
         {
@@ -1938,10 +1986,9 @@ namespace gamescope
         else
             GetVBlankTimer().MarkPresentation( ulTime );
         const uint64_t ulSequence = ( uint64_t( uSeqHi ) << 32ul ) | uSeqLo;
-        vulkan_framegen_publish_present_feedback( pFeedbackCtx->tag, ulTime, ulSequence,
-            true, pPlane->m_pBackend->PresentationTimestampsAreMonotonic() );
+        pFeedbackCtx->Presented( ulTime, ulSequence, pPlane->m_pBackend->PresentationTimestampsAreMonotonic() );
         wp_presentation_feedback_destroy( pFeedback );
-        delete pFeedbackCtx;
+        pFeedbackCtx->DecRef();
 
         // Nudge so that steamcompmgr releases commits.
         nudge_steamcompmgr();
@@ -1951,7 +1998,7 @@ namespace gamescope
         WaylandPresentationFeedbackCtx *pFeedbackCtx = static_cast<WaylandPresentationFeedbackCtx *>( pData );
         vulkan_framegen_publish_present_feedback( pFeedbackCtx->tag, 0, 0, false, false );
         wp_presentation_feedback_destroy( pFeedback );
-        delete pFeedbackCtx;
+        pFeedbackCtx->DecRef();
 
         // Nudge so that steamcompmgr releases commits.
         nudge_steamcompmgr();
